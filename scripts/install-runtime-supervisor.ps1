@@ -22,8 +22,7 @@ if ($Remove) {
   return
 }
 
-$powerShellCommand = Get-Command pwsh.exe -ErrorAction SilentlyContinue
-if (-not $powerShellCommand) { $powerShellCommand = Get-Command powershell.exe -ErrorAction Stop }
+$powerShellPath = Resolve-CodexUsagePowerShellPath
 $supervisorScript = Join-Path $PSScriptRoot 'runtime-supervisor.ps1'
 if (-not (Test-Path -LiteralPath $supervisorScript -PathType Leaf)) { throw "运行时协调器不存在：$supervisorScript" }
 if (-not (Test-Path -LiteralPath $hiddenLauncher -PathType Leaf)) { throw "隐藏启动器不存在：$hiddenLauncher" }
@@ -37,7 +36,7 @@ $taskInstalled = $false
 if (Get-Command Register-ScheduledTask -ErrorAction SilentlyContinue) {
   try {
     $currentUser = [Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $arguments = '"{0}" "{1}" {2}' -f $hiddenLauncher, $powerShellCommand.Source, $Port
+    $arguments = '"{0}" "{1}" {2}' -f $hiddenLauncher, $powerShellPath, $Port
     $action = New-ScheduledTaskAction -Execute $wscript -Argument $arguments -WorkingDirectory $PSScriptRoot
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $currentUser
     $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
@@ -57,7 +56,7 @@ if ($taskInstalled) {
   $shell = New-Object -ComObject WScript.Shell
   $shortcut = $shell.CreateShortcut($startupShortcut)
   $shortcut.TargetPath = $wscript
-  $shortcut.Arguments = '"' + $hiddenLauncher + '" "' + $powerShellCommand.Source + '" ' + $Port
+  $shortcut.Arguments = '"' + $hiddenLauncher + '" "' + $powerShellPath + '" ' + $Port
   $shortcut.WorkingDirectory = $PSScriptRoot
   $shortcut.Description = 'Starts the Codex Usage Monitor runtime supervisor.'
   $shortcut.WindowStyle = 7

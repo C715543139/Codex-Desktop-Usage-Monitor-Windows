@@ -74,6 +74,9 @@ try {
   foreach ($process in @(Get-CodexUsageInjectorProcesses)) {
     Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
   }
+  if (Test-Path -LiteralPath $CodexUsageStateRoot -PathType Container) {
+    Get-ChildItem -LiteralPath $CodexUsageStateRoot -File -Filter 'injector-*.log' | Remove-Item -Force -ErrorAction SilentlyContinue
+  }
   Write-CodexUsageShutdownLog '监视器退出完成。'
 } catch {
   Write-CodexUsageShutdownLog "退出失败：$($_.Exception.Message)"

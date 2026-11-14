@@ -74,6 +74,12 @@ try {
   $hasCdpProcess = @($mains | Where-Object { $_.HasCdpArgument }).Count -gt 0
   $activePort = if ($codexRunning) { Resolve-CodexUsageCdpPort $Port } else { 0 }
   $debugReady = [bool]$activePort
+  if (-not $debugReady) {
+    # Refresh after discovery because the main process may already have exited.
+    $mains = @(Get-CodexUsageMainCodexProcesses)
+    $codexRunning = $mains.Count -gt 0
+    $hasCdpProcess = @($mains | Where-Object { $_.HasCdpArgument }).Count -gt 0
+  }
   $plan = Get-CodexMonitorLaunchPlan $debugReady $codexRunning $hasCdpProcess
   if ($plan -eq 'wait-cdp') {
     # A timeout or normal quit must never turn a CDP launch into a native one.
@@ -94,7 +100,9 @@ try {
       if ($supervisorState -and $supervisorState.phase -eq 'waiting-for-codex' -and -not @(Get-CodexUsageMainCodexProcesses).Count) { return }
     } while ((Get-Date) -lt $deadline)
     if (-not $activePort) {
-      throw '运行时协调器未能将原生 Codex 切换为带监视插件的模式。请查看 runtime-supervisor.log。'
+      $desktopProcesses = @(Get-CodexUsageDesktopProcesses)
+      $details = ($desktopProcesses | ForEach-Object { "PID $($_.ProcessId)：$($_.State)" }) -join '，'
+      throw "运行时协调器未能将原生 Codex 切换为带监视插件的模式。$details 请查看 runtime-supervisor.log。"
     }
     $debugReady = $true
   }

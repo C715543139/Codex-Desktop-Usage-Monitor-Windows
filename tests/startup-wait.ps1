@@ -5,6 +5,45 @@ function Assert-Startup($Condition, [string]$Message) {
   if (-not $Condition) { throw $Message }
 }
 
+$now = [DateTime]::UtcNow
+$desktop = [pscustomobject]@{ ProcessId = 123; CommandLine = 'ChatGPT.exe'; CreationDate = $now.AddMinutes(-5); HasWindow = $false; SuspendedThread = $true; State = '' }
+Assert-Startup ((Get-CodexUsageDesktopProcessState $desktop $now) -eq 'suspected-residual') 'Old windowless suspended process must have a specific diagnostic.'
+$desktop.HasWindow = $true
+Assert-Startup ((Get-CodexUsageDesktopProcessState $desktop $now) -eq 'running') 'A visible instance must not be classified as a residual.'
+$desktop.HasWindow = $false
+$desktop.CreationDate = $now.AddSeconds(-10)
+Assert-Startup ((Get-CodexUsageDesktopProcessState $desktop $now) -eq 'starting') 'Fresh suspended processes can be legitimate startup.'
+$desktop.CreationDate = $now.AddMinutes(-5)
+$desktop.SuspendedThread = $false
+Assert-Startup ((Get-CodexUsageDesktopProcessState $desktop $now) -eq 'background') 'Windowless alone is not evidence of a residual.'
+$desktop.CreationDate = $null
+Assert-Startup ((Get-CodexUsageDesktopProcessState $desktop $now) -eq 'unknown') 'Missing metadata must remain conservative.'
+$desktop.CommandLine = 'ChatGPT.exe --type=crashpad-handler'
+Assert-Startup ((Get-CodexUsageDesktopProcessState $desktop $now) -eq 'helper') 'Crash handlers must not block startup as desktop instances.'
+$desktop.State = 'suspected-residual'
+Assert-Startup ((Get-CodexUsageBlockedLaunchMessage @($desktop)) -match 'PID 123' -and (Get-CodexUsageBlockedLaunchMessage @($desktop)) -match '未自动结束') 'Residual diagnostic must identify PID and preserve user control.'
+
+# Exercise discovery through mocked OS boundaries; never stop a desktop process.
+function Get-CimInstance { @(
+  [pscustomobject]@{ ProcessId = 123; CommandLine = 'ChatGPT.exe'; CreationDate = $now.AddMinutes(-5) },
+  [pscustomobject]@{ ProcessId = 124; CommandLine = 'ChatGPT.exe --type=crashpad-handler'; CreationDate = $now }
+) }
+function Get-Process { [pscustomobject]@{ StartTime = $now.AddMinutes(-5); MainWindowHandle = 0; Threads = @([pscustomobject]@{ ThreadState = 'Wait'; WaitReason = 'Suspended' }) } }
+$found = @(Get-CodexUsageDesktopProcesses)
+Assert-Startup ($found.Count -eq 1 -and $found[0].State -eq 'suspected-residual') 'Discovery must exclude helpers and classify the main process.'
+$now = [DateTime]::new($now.Ticks - ($now.Ticks % 10), [DateTimeKind]::Utc)
+function Get-Process { [pscustomobject]@{ StartTime = $now.AddMinutes(-5).AddTicks(1); MainWindowHandle = 0; Threads = @([pscustomobject]@{ ThreadState = 'Wait'; WaitReason = 'Suspended' }) } }
+$found = @(Get-CodexUsageDesktopProcesses)
+Assert-Startup ($found[0].State -eq 'suspected-residual') 'CIM microsecond truncation must not look like PID reuse.'
+function Get-Process { [pscustomobject]@{ StartTime = $now; MainWindowHandle = 0; Threads = @() } }
+Assert-Startup (@(Get-CodexUsageDesktopProcesses)[0].State -eq 'unknown') 'A reused PID must not inherit an old process classification.'
+function Get-Process { throw 'Process exited or access denied' }
+$found = @(Get-CodexUsageDesktopProcesses)
+Assert-Startup ($found.Count -eq 1 -and $found[0].State -eq 'unknown') 'Process inspection failures must not silently authorize a second launch.'
+function Get-CimInstance { @() }
+Assert-Startup (@(Get-CodexUsageDesktopProcesses).Count -eq 0) 'A fresh snapshot must allow launch after the main process exits.'
+Remove-Item Function:\Get-CimInstance, Function:\Get-Process
+
 Assert-Startup ((Get-CodexUsageStartupPhase $true $false) -eq 'waiting-ui') 'A live slow-starting daemon must remain pending, not fail.'
 Assert-Startup ((Get-CodexUsageStartupPhase $true $true) -eq 'ready') 'A matching live heartbeat should promote pending to ready.'
 Assert-Startup ((Get-CodexUsageStartupPhase $false $false) -eq 'failed') 'A daemon that exits must fail.'
@@ -31,6 +70,60 @@ try {
   Assert-Startup ((Get-CodexUsageRuntimeControl).enabled) 'Monitor re-enable state must survive a fresh read.'
   $supervisorPath = Get-CodexUsageRuntimeSupervisorPathFromCommandLine '"C:\Program Files\PowerShell\7\pwsh.exe" -File "C:\Codex Usage\scripts\runtime-supervisor.ps1" -Port 9335'
   Assert-Startup ($supervisorPath -eq 'C:\Codex Usage\scripts\runtime-supervisor.ps1') 'Supervisor process identification must preserve quoted script paths.'
+
+  & {
+    $queueExe = Join-Path $startupTestRoot 'codex.exe'
+    [IO.File]::WriteAllBytes($queueExe, [byte[]](0, 1))
+    $desktopProcess = [pscustomobject]@{Name='ChatGPT.exe'; ProcessId=100; ParentProcessId=1; CommandLine='ChatGPT.exe'}
+    $appServer = [pscustomobject]@{Name='codex.exe'; ProcessId=110; ParentProcessId=100; CommandLine='codex.exe -c feature=true app-server --analytics-default-enabled'; ExecutablePath=$queueExe}
+    $otherInstance = [pscustomobject]@{Name='codex.exe'; ProcessId=120; ParentProcessId=200; CommandLine='codex.exe app-server'; ExecutablePath=$queueExe}
+    $proxy = [pscustomobject]@{Name='codex.exe'; ProcessId=130; ParentProcessId=100; CommandLine='codex.exe app-server proxy'; ExecutablePath=$queueExe}
+    $unrelated = [pscustomobject]@{Name='codex.exe'; ProcessId=140; ParentProcessId=100; CommandLine='codex.exe exec-server app-server'; ExecutablePath=$queueExe}
+    $connection = [pscustomobject]@{LocalAddress='127.0.0.1'; OwningProcess=100}
+    $processesFixture = @($desktopProcess, $appServer, $otherInstance, $proxy, $unrelated)
+    function Get-CimInstance($ClassName, $Filter, $Namespace, $ErrorAction) {
+      if ($ClassName -eq 'MSFT_NetTCPConnection') {
+        Assert-Startup ($Filter -eq 'LocalPort = 9336 AND State = 2') 'Queue selection must inspect the selected port.'
+        return $connection
+      }
+      return $processesFixture
+    }
+    $originalRuntime = $env:CODEX_APP_RUNTIME_CLI_PATH
+    try {
+      $env:CODEX_APP_RUNTIME_CLI_PATH = $null
+      Assert-Startup ((Resolve-CodexUsageDesktopQueueCliPath -Port 9336) -eq $queueExe) 'A normal shortcut must select the CLI serving its connected desktop.'
+      $otherInstance.ParentProcessId = 100
+      Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'Multiple matching app servers are ambiguous.'
+      $otherInstance.ParentProcessId = 200
+      $appServer.ExecutablePath = Join-Path $startupTestRoot 'missing\codex.exe'
+      Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'A missing desktop CLI must not fall back to another executable.'
+      $appServer.ExecutablePath = $queueExe
+      $connection.OwningProcess = 999
+      Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'A different listener cannot select the desktop CLI.'
+      $connection = $null
+      Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'Discovery must tolerate a desktop that already closed.'
+    } finally { $env:CODEX_APP_RUNTIME_CLI_PATH = $originalRuntime }
+  }
+  & {
+    $CodexUsageStateRoot = $startupTestRoot
+    $CodexUsageStatePath = Join-Path $startupTestRoot 'state.json'
+    Write-CodexUsageState @{startupPhase='waiting-ui'}
+    $bytes = [IO.File]::ReadAllBytes($CodexUsageStatePath)
+    Assert-Startup ($bytes[0] -eq 0x7B) 'Startup state must begin with a JSON object, without a UTF-8 BOM.'
+    $restorePath = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\restore-monitor.ps1'
+    $restoreAst = [Management.Automation.Language.Parser]::ParseFile($restorePath, [ref]$null, [ref]$null)
+    # The local shutdown flow nests cleanup inside its progress-reporting try block.
+    $body = @($restoreAst.FindAll({
+      param($node)
+      ($node -is [Management.Automation.Language.PipelineAst] -or
+       $node -is [Management.Automation.Language.IfStatementAst]) -and
+        ($node.Extent.Text -match '^Remove-Item -LiteralPath \$CodexUsageStatePath' -or
+         $node.Extent.Text -match '^if \(Test-Path -LiteralPath \$CodexUsageStateRoot')
+    }, $true))
+    Assert-Startup ($body.Count -eq 2) 'Restore cleanup must include state removal and log cleanup.'
+    & ([scriptblock]::Create(($body.Extent.Text -join [Environment]::NewLine)))
+    Assert-Startup (-not (Test-Path -LiteralPath $CodexUsageStatePath)) 'Restore should remove its state under strict mode.'
+  }
   $emptyPath = Join-Path $startupTestRoot 'empty.log'
   $outputPath = Join-Path $startupTestRoot 'stdout.log'
   [IO.File]::WriteAllText($emptyPath, '')
@@ -89,23 +182,24 @@ $parseTokens = $null
 $parseErrors = $null
 $startupAst = [Management.Automation.Language.Parser]::ParseFile($startupSource, [ref]$parseTokens, [ref]$parseErrors)
 Assert-Startup ($parseErrors.Count -eq 0) 'Startup script must parse.'
-# Exercise only the shell-selection statements, with command discovery mocked.
-# This never starts a monitor or imports the user's stored provider credentials.
+# Stable hosts survive the desktop app's package upgrades.
 & {
-  $originalPowerShell = $env:CODEX_USAGE_POWERSHELL_PATH
-  $shellSelection = [scriptblock]::Create((@($startupAst.EndBlock.Statements | Where-Object {
-    $_.Extent.Text -match '^\$powerShellCommand\s*=' -or $_.Extent.Text -match '^if\s*\(\$powerShellCommand\)'
-  } | ForEach-Object { $_.Extent.Text }) -join "`n"))
-  function Get-Command { param($Name, $ErrorAction) return $script:availableTestShell }
-  try {
-    $script:availableTestShell = $null
-    $env:CODEX_USAGE_POWERSHELL_PATH = 'stale-pwsh.exe'
-    . $shellSelection
-    Assert-Startup ($env:CODEX_USAGE_POWERSHELL_PATH -eq (Get-CodexUsageWindowsPowerShellPath)) 'Without PowerShell 7, the updater must receive the real Windows PowerShell path.'
-    $script:availableTestShell = [pscustomobject]@{ Source = 'C:\test\PowerShell 7\pwsh.exe' }
-    . $shellSelection
-    Assert-Startup ($env:CODEX_USAGE_POWERSHELL_PATH -eq $script:availableTestShell.Source) 'An available PowerShell 7 should remain preferred.'
-  } finally { $env:CODEX_USAGE_POWERSHELL_PATH = $originalPowerShell }
+  $stable = Join-Path $env:ProgramFiles 'PowerShell\7\pwsh.exe'
+  $legacy = 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe'
+  $private = [pscustomobject]@{ Source = 'C:\Program Files\WindowsApps\OpenAI.Codex_1.2.0\app\pwsh.exe' }
+  $portable = [pscustomobject]@{ Source = 'C:\Tools\pwsh.exe' }
+  $available = @($private, $portable)
+  $hasStable = $true
+  function Test-Path($LiteralPath, $PathType) { return $LiteralPath -eq $stable -and $hasStable }
+  function Get-Command($Name, [switch]$All, $CommandType, $ErrorAction) { return $available }
+  function Get-CodexUsageWindowsPowerShellPath { return $legacy }
+  Assert-Startup ((Resolve-CodexUsagePowerShellPath) -eq $stable) 'Standard PowerShell 7 must win over a private app shell.'
+  $hasStable = $false
+  Assert-Startup ((Resolve-CodexUsagePowerShellPath) -eq $portable.Source) 'Portable PowerShell should survive a private PATH entry.'
+  $available = @($private)
+  Assert-Startup ((Resolve-CodexUsagePowerShellPath) -eq $legacy) 'Only private hosts should fall back to system PowerShell.'
+  $available = @()
+  Assert-Startup ((Resolve-CodexUsagePowerShellPath) -eq $legacy) 'No PowerShell 7 should fall back to system PowerShell.'
 }
 $probeAst = $startupAst.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-MonitorInjection' }, $true)
 . ([scriptblock]::Create($probeAst.Extent.Text))
