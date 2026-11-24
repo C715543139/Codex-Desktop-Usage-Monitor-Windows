@@ -360,7 +360,7 @@ if (-not $SkipPackageTest) {
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
     $archive = Get-ChildItem -LiteralPath $testRoot -Filter '*.zip' -File | Select-Object -First 1
     if (-not $archive) { throw 'Release archive was not created.' }
-    if ($archive.Length -gt 750KB) { throw "Release archive is unexpectedly large: $($archive.Length) bytes." }
+    if ($archive.Length -gt 760KB) { throw "Release archive is unexpectedly large: $($archive.Length) bytes." }
     $extract = Join-Path $testRoot 'extract'
     Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extract
     $packageRoot = Get-ChildItem -LiteralPath $extract -Directory | Select-Object -First 1

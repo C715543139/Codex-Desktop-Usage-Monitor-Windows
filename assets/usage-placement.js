@@ -3,7 +3,6 @@
   const COMPOSER_SELECTORS = Object.freeze([
     ".composer-surface-chrome",
     '[data-testid="composer"]',
-    '[data-testid*="composer-"]',
     '[class*="ComposerLayoutRoot"]',
   ]);
   const EDITABLE_SELECTOR = 'textarea, [contenteditable="true"]';
@@ -62,21 +61,33 @@
       .filter((node) => isVisible(node) && !node.closest(`#${hostId}`));
     const editables = visibleEditables.filter((node) => !isChatGptComposer(node) && !isDotComposer(node));
     const nearestComposer = (editable) => {
-      const explicit = editable.closest(composerSelector);
-      if (explicit && isVisible(explicit)) return { composer: explicit, strategy: "explicit-editable" };
-      let current = editable.parentElement;
-      for (let depth = 0; current && depth < 6; depth += 1, current = current.parentElement) {
-        const rect = box(current);
-        if (rect && rect.height >= 56 && rect.height <= 260 && current.querySelectorAll(CONTROL_SELECTOR).length >= 2) {
-          return { composer: current, strategy: `editable-ancestor-${depth + 1}` };
-        }
+      const composer = editable.closest(composerSelector);
+      if (!composers.includes(composer) || editable.closest('[hidden], [inert], [aria-hidden="true"]')) return null;
+      // Document tabs use the same ComposerLayoutRoot for a floating input.
+      // Only accept an input belonging to the active chat on the tabbed desktop.
+      const page = editable.closest("[data-app-shell-active-page]");
+      if (editable.closest("[data-right-panel-composer-overlay-content]")) return null;
+      if (page) {
+        if (page.getAttribute("data-app-shell-active-page") !== "true") return null;
+        const threadInput = editable.closest('[data-composer-placement="thread"], [data-thread-find-composer]');
+        const workLabel = ["aria-label", "placeholder", "data-placeholder"].some(attribute =>
+          /\bCodex\b|\bWork with ChatGPT\b|\bChatGPT\s+(?:Work\b|工作)/i.test(editable.getAttribute(attribute) || ""));
+        if (!threadInput && !workLabel) return null;
       }
-      return null;
+      if (editable.checkVisibility && !editable.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return null;
+      // A document tab can cover a still-mounted chat. Check the editable itself
+      // and ignore our own portal so opening its popover does not hide it.
+      if (document.elementsFromPoint) {
+        const rect = box(editable);
+        const y = rect.y + rect.height / 2;
+        const exposed = [0.5, 0.2, 0.8].some((fraction) => {
+          const top = document.elementsFromPoint(rect.x + rect.width * fraction, y).find(node => node.id !== hostId);
+          return top && editable.contains(top);
+        });
+        if (!exposed) return null;
+      }
+      return { composer, strategy: "explicit-editable" };
     };
-    const preferredEditable = preferredComposer && preferredComposer.isConnected && isVisible(preferredComposer)
-      ? editables.find((editable) => preferredComposer.contains(editable))
-      : null;
-    const preferredMatch = preferredEditable ? nearestComposer(preferredEditable) : null;
     const candidates = editables
       .map((editable, order) => {
         const match = nearestComposer(editable);
@@ -95,6 +106,7 @@
         order: candidate.order,
       };
     };
+    const preferredMatch = candidates.find(candidate => candidate.composer === preferredComposer);
     const fallbackMatch = candidates.sort((left, right) => {
       const leftScore = candidateScore(left);
       const rightScore = candidateScore(right);
@@ -102,7 +114,7 @@
         || rightScore.explicit - leftScore.explicit
         || leftScore.x - rightScore.x
         || leftScore.order - rightScore.order;
-    })[0] || (composers.length ? { composer: composers.at(-1), strategy: "explicit-composer" } : null);
+    })[0];
     const match = preferredMatch || fallbackMatch;
     if (!match) {
       return {
@@ -211,18 +223,53 @@
     if (apiColumnsVisible) columnWidths.push(230, 170);
     while (columnWidths.length < columnCount) columnWidths.push(230);
     const columnWidthTotal = columnWidths.reduce((total, width) => total + width, 0);
-    const renderedPopoverWidth = box(host.shadowRoot?.querySelector(".usage-popover"))?.width || 0;
     const historyOpen = host.dataset.historyOpen === "true";
-    const popoverWidth = Math.min(Math.max(0, window.innerWidth - 24), historyOpen
-      ? renderedPopoverWidth || 450
-      : Math.max(280, renderedPopoverWidth, columnWidthTotal + 40));
+    const viewportWidth = Math.max(1, window.innerWidth - 24);
+    const barTop = Math.round(placementY);
+    const barBottom = barTop + hostHeight;
+    const panelGap = 8;
+    const above = barTop - panelGap - 12;
+    const below = window.innerHeight - 12 - barBottom - panelGap;
+    const availableHeight = Math.max(1, above, below);
+    const naturalWidth = historyOpen ? 450 : columnWidthTotal + 40;
+    const minColumnWidth = 155;
+    const popover = host.shadowRoot?.querySelector(".usage-popover");
+    const applyWidth = (width) => {
+      const wrapped = columnWidthTotal + 24 > width;
+      const columnsPerRow = Math.max(1, Math.min(columnCount, Math.floor((width - 24) / minColumnWidth)));
+      host.dataset.wrappedColumns = String(wrapped);
+      host.style.setProperty("--usage-column-widths", wrapped
+        ? `repeat(${columnsPerRow}, minmax(0, 1fr))`
+        : columnWidths.map(columnWidth => `${columnWidth}px`).join(" "));
+      host.style.setProperty("--usage-popover-width", `${width}px`);
+    };
+    const measureFit = (width) => {
+      applyWidth(width);
+      const height = popover?.offsetHeight || 0;
+      return { width, height, scale: Math.min(1, viewportWidth / width, availableHeight / Math.max(1, height)) };
+    };
+    let fit = measureFit(Math.min(viewportWidth, naturalWidth));
+    if (!historyOpen && fit.scale < 0.75) {
+      // In short windows, an extra column can fit the content at a larger font size.
+      for (let count = 2; count <= columnCount; count++) {
+        const width = count * minColumnWidth + 24;
+        if (width <= viewportWidth || width >= naturalWidth || viewportWidth / width <= fit.scale) continue;
+        const candidate = measureFit(width);
+        if (candidate.scale > fit.scale) fit = candidate;
+      }
+      applyWidth(fit.width);
+    }
+    const { width: popoverWidth, height, scale } = fit;
+    // Keep the bar clickable on either side of the expanded panel.
+    const scaledHeight = height * scale;
+    const bottomEdge = scaledHeight <= above + 0.01 ? barTop - panelGap : barBottom + panelGap + scaledHeight;
+    host.style.setProperty("--usage-popover-scale", String(scale));
+    host.style.setProperty("--usage-popover-bottom", `${barBottom - bottomEdge}px`);
     const desiredLeftExtension = resetForecastVisible ? -160 : 0;
-    const rightEdgeShift = window.innerWidth - 12 - placementX - popoverWidth;
-    const popoverShift = historyOpen
-      ? Math.max(12 - placementX, Math.min(-16, rightEdgeShift))
-      : Math.max(12 - placementX, Math.min(desiredLeftExtension, rightEdgeShift) - 16);
-    host.style.setProperty("--usage-column-widths", columnWidths.map((width) => `${width}px`).join(" "));
-    host.style.setProperty("--usage-popover-width", `${popoverWidth}px`);
+    const rightEdgeShift = window.innerWidth - 12 - placementX - popoverWidth * scale;
+    const popoverShift = Math.max(12 - placementX, historyOpen
+      ? Math.min(-16, rightEdgeShift)
+      : Math.min(desiredLeftExtension, rightEdgeShift) - 16);
     host.style.setProperty("--usage-popover-shift", `${popoverShift}px`);
     host.dataset.anchor = inlineInput ? "reserved-composer-row"
       : shiftedRight ? "right-control-gap" : approval ? "approval" : widestGap ? "control-gap" : anchor ? "control" : "composer-left";
