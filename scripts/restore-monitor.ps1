@@ -2,7 +2,6 @@
 param(
   [ValidateRange(1024, 65535)]
   [int]$Port = 9335,
-  [switch]$DisableRuntime,
   [switch]$CloseCodex,
   [switch]$ReportProgress,
   [string]$Reason = 'command'
@@ -18,6 +17,27 @@ function Write-CodexUsageShutdownLog([string]$Message) {
   } catch {}
 }
 
+function Stop-CodexUsageCodexProcessGeneration {
+  [CmdletBinding()]
+  param([int[]]$RootProcessIds = @())
+  $roots = @($RootProcessIds | Where-Object { $_ -gt 0 } | Select-Object -Unique)
+  if (-not $roots.Count) { return }
+  $selected = [Collections.Generic.HashSet[int]]::new()
+  foreach ($rootId in $roots) { [void]$selected.Add($rootId) }
+  try {
+    $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'ChatGPT.exe'" -ErrorAction Stop)
+    do {
+      $added = $false
+      foreach ($process in $processes) {
+        if ($selected.Contains([int]$process.ParentProcessId) -and $selected.Add([int]$process.ProcessId)) { $added = $true }
+      }
+    } while ($added)
+  } catch {}
+  foreach ($processId in @($selected)) {
+    Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+  }
+}
+
 try {
   Write-CodexUsageShutdownLog "退出脚本启动，PID $PID，原因 $Reason。"
   . (Join-Path $PSScriptRoot 'monitor-utils.ps1')
@@ -25,17 +45,14 @@ try {
     $state = Get-CodexUsageState
     if ($state -and $state.PSObject.Properties['port']) { $Port = [int]$state.port }
   }
-  if ($DisableRuntime) { [void](Set-CodexUsageRuntimeControl -Enabled $false -Reason $Reason) }
   $rootIds = @()
   if ($CloseCodex) {
-    $rootIds = @(Get-CodexUsageMainCodexProcesses | ForEach-Object { $_.ProcessId } | Where-Object { $_ -gt 0 } | Select-Object -Unique)
+    $rootIds = @(Get-CodexUsageDesktopProcesses | ForEach-Object { $_.ProcessId } | Where-Object { $_ -gt 0 } | Select-Object -Unique)
   }
   if ($ReportProgress) {
     [Console]::Out.WriteLine('{"event":"shutdown-started"}')
     [Console]::Out.Flush()
   }
-  Stop-CodexUsageRuntimeSupervisorProcesses -GracefulTimeoutSeconds 2
-  Write-CodexUsageShutdownLog '启动协调器已停止。'
 
   if ($CloseCodex) {
     foreach ($processId in $rootIds) {
@@ -85,8 +102,6 @@ try {
 
 if ($CloseCodex) {
   Write-Host '监控进程已停用，Codex 已关闭。重新运行 Codex Usage Monitor 快捷方式可再次启用。'
-} elseif ($DisableRuntime) {
-  Write-Host '监控进程已停用；ChatGPT 保持运行。重新运行 Codex Usage Monitor 快捷方式可再次启用。'
 } else {
   Write-Host 'Codex 用量监视器已停止并从当前 renderer 移除。'
 }

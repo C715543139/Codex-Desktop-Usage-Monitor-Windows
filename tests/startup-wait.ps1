@@ -49,38 +49,21 @@ Assert-Startup ((Get-CodexUsageStartupPhase $true $true) -eq 'ready') 'A matchin
 Assert-Startup ((Get-CodexUsageStartupPhase $false $false) -eq 'failed') 'A daemon that exits must fail.'
 Assert-Startup ((Get-CodexUsageStartupPhase $false $true) -eq 'failed') 'A previous heartbeat must not conceal subsequent daemon exit.'
 
-$pendingState = [pscustomobject]@{ startedAt = [DateTimeOffset]::UtcNow.AddSeconds(-200).ToString('o'); startupVerifiedAt = $null }
-Assert-Startup (Test-CodexUsageInjectorStartupExpired $pendingState) 'An unresponsive backend must not be reused forever.'
-$pendingState.startupVerifiedAt = [DateTimeOffset]::UtcNow.ToString('o')
-Assert-Startup (-not (Test-CodexUsageInjectorStartupExpired $pendingState)) 'A recent successful probe must preserve the healthy backend.'
-Assert-Startup (-not (Test-CodexUsageInjectorStartupExpired ([pscustomobject]@{ startedAt = [DateTimeOffset]::UtcNow.ToString('o') }))) 'A newly started backend must retain its renderer loading grace.'
-
-$removedInjector = Join-Path $env:LOCALAPPDATA 'Programs\CodexUsageMonitor\0.0.1\scripts\injector.mjs'
-Assert-Startup (Test-CodexUsageManagedInjectorPath $removedInjector) 'A deleted managed package must not hide its running injector from retirement.'
-Assert-Startup (-not (Test-CodexUsageManagedInjectorPath (Join-Path $env:LOCALAPPDATA 'Programs\OtherApp\0.0.1\scripts\injector.mjs'))) 'Unrelated injector paths must remain outside managed ownership.'
-
 $startupTestRoot = Join-Path ([IO.Path]::GetTempPath()) ('codex-startup-wait-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $startupTestRoot | Out-Null
-$originalRuntimeStateRoot = $CodexUsageStateRoot
 try {
-  $CodexUsageStateRoot = Join-Path $startupTestRoot 'runtime-state'
-  [void](Set-CodexUsageRuntimeControl -Enabled $false -Reason 'test')
-  Assert-Startup (-not (Get-CodexUsageRuntimeControl).enabled) 'Persisted monitor disable state must survive a fresh read.'
-  [void](Set-CodexUsageRuntimeControl -Enabled $true -Reason 'test')
-  Assert-Startup ((Get-CodexUsageRuntimeControl).enabled) 'Monitor re-enable state must survive a fresh read.'
-  $supervisorPath = Get-CodexUsageRuntimeSupervisorPathFromCommandLine '"C:\Program Files\PowerShell\7\pwsh.exe" -File "C:\Codex Usage\scripts\runtime-supervisor.ps1" -Port 9335'
-  Assert-Startup ($supervisorPath -eq 'C:\Codex Usage\scripts\runtime-supervisor.ps1') 'Supervisor process identification must preserve quoted script paths.'
-
   & {
     $queueExe = Join-Path $startupTestRoot 'codex.exe'
     [IO.File]::WriteAllBytes($queueExe, [byte[]](0, 1))
-    $desktopProcess = [pscustomobject]@{Name='ChatGPT.exe'; ProcessId=100; ParentProcessId=1; CommandLine='ChatGPT.exe'}
+    $desktopProcess = [pscustomobject]@{Name='ChatGPT.exe'; ProcessId=100; ParentProcessId=1; CommandLine='ChatGPT.exe'; ExecutablePath='C:\desktop\ChatGPT.exe'}
+    $nodeCommand = 'ChatGPT.exe --type=utility --utility-sub-type=node.mojom.NodeService'
+    $nodeHelper = [pscustomobject]@{Name='ChatGPT.exe'; ProcessId=101; ParentProcessId=100; CommandLine=$nodeCommand; ExecutablePath=$desktopProcess.ExecutablePath}
     $appServer = [pscustomobject]@{Name='codex.exe'; ProcessId=110; ParentProcessId=100; CommandLine='codex.exe -c feature=true app-server --analytics-default-enabled'; ExecutablePath=$queueExe}
     $otherInstance = [pscustomobject]@{Name='codex.exe'; ProcessId=120; ParentProcessId=200; CommandLine='codex.exe app-server'; ExecutablePath=$queueExe}
     $proxy = [pscustomobject]@{Name='codex.exe'; ProcessId=130; ParentProcessId=100; CommandLine='codex.exe app-server proxy'; ExecutablePath=$queueExe}
     $unrelated = [pscustomobject]@{Name='codex.exe'; ProcessId=140; ParentProcessId=100; CommandLine='codex.exe exec-server app-server'; ExecutablePath=$queueExe}
     $connection = [pscustomobject]@{LocalAddress='127.0.0.1'; OwningProcess=100}
-    $processesFixture = @($desktopProcess, $appServer, $otherInstance, $proxy, $unrelated)
+    $processesFixture = @($desktopProcess, $nodeHelper, $appServer, $otherInstance, $proxy, $unrelated)
     function Get-CimInstance($ClassName, $Filter, $Namespace, $ErrorAction) {
       if ($ClassName -eq 'MSFT_NetTCPConnection') {
         Assert-Startup ($Filter -eq 'LocalPort = 9336 AND State = 2') 'Queue selection must inspect the selected port.'
@@ -95,6 +78,23 @@ try {
       $otherInstance.ParentProcessId = 100
       Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'Multiple matching app servers are ambiguous.'
       $otherInstance.ParentProcessId = 200
+      $appServer.ParentProcessId = 101
+      Assert-Startup ((Resolve-CodexUsageDesktopQueueCliPath 9336) -eq $queueExe) 'Select the app-server under this desktop Node utility alongside a direct exec-server.'
+      $otherInstance.ParentProcessId = 100
+      Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'A direct and a helper-owned app-server are ambiguous even when they share an executable.'
+      $otherInstance.ParentProcessId = 200
+      foreach ($invalidCommand in @('ChatGPT.exe --type=utility --utility-sub-type=network.mojom.NetworkService',
+                                    'ChatGPT.exe --type=renderer --utility-sub-type=node.mojom.NodeService')) {
+        $nodeHelper.CommandLine = $invalidCommand
+        Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'Only Electron Node utilities can host this desktop service.'
+      }
+      $nodeHelper.CommandLine = $nodeCommand
+      $nodeHelper.ExecutablePath = 'C:\other\ChatGPT.exe'
+      Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'A similarly named helper from a different installation must be ignored.'
+      $nodeHelper.ExecutablePath = $desktopProcess.ExecutablePath
+      $nodeHelper.ParentProcessId = 200
+      Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'A helper owned by another desktop must be ignored.'
+      $nodeHelper.ParentProcessId = 100
       $appServer.ExecutablePath = Join-Path $startupTestRoot 'missing\codex.exe'
       Assert-Startup (-not (Resolve-CodexUsageDesktopQueueCliPath 9336)) 'A missing desktop CLI must not fall back to another executable.'
       $appServer.ExecutablePath = $queueExe
@@ -144,7 +144,6 @@ try {
   } finally { $shared.Dispose() }
   Assert-Startup ((Read-CodexUsageStartupLog $outputPath 5) -eq 'error') 'Log diagnostics must be bounded.'
 } finally {
-  $CodexUsageStateRoot = $originalRuntimeStateRoot
   # The exact GUID directory above is test-owned; no user state is touched.
   Remove-Item -LiteralPath $startupTestRoot -Recurse -Force
 }
@@ -226,6 +225,7 @@ Assert-Startup (-not (Wait-CodexUsageCdpPort 9335 0 0)) 'A CDP deadline should r
   $script:pendingCdpProbes = [Collections.Generic.List[int]]::new()
   $script:pendingCdpSleeps = [Collections.Generic.List[int]]::new()
   $script:pendingReadyPort = 0
+  $script:shutdownPolls = 0
   $script:pendingCreateDuringDiscovery = $false
   function Get-CimInstance($ClassName, $Filter, $ErrorAction) {
     if ($Filter -match '^ProcessId = (\d+)$') {
@@ -249,7 +249,7 @@ Assert-Startup (-not (Wait-CodexUsageCdpPort 9335 0 0)) 'A CDP deadline should r
   function Start-Sleep([int]$Milliseconds) {
     $script:pendingCdpSleeps.Add($Milliseconds)
     # Simulate the same process exiting between polls, without sleeping.
-    $script:pendingCdpProcesses = @()
+    if (--$script:shutdownPolls -le 0) { $script:pendingCdpProcesses = @() }
   }
   $oldProcess = [pscustomobject]@{
     ProcessId = 501; CreationDate = [DateTime]::UtcNow.AddHours(-2)
@@ -268,6 +268,22 @@ Assert-Startup (-not (Wait-CodexUsageCdpPort 9335 0 0)) 'A CDP deadline should r
     Assert-Startup ($staleFailure -match '调试端口未就绪' -and $staleFailure -match '残留' -and $staleFailure -match 'PID 501') 'Repeated shortcut clicks must identify stale startup processes instead of waiting another 180 seconds.'
   }
   Assert-Startup ($script:pendingCdpProbes.Count -eq 0 -and $script:pendingCdpSleeps.Count -eq 0) 'Expired candidates should return without probing or sleeping.'
+
+  $script:pendingCdpProcesses = @($oldProcess)
+  $script:shutdownPolls = 13
+  Assert-Startup ((Wait-CodexUsagePendingCdpPort -ExitGraceMilliseconds 8000) -eq 0) 'An exiting desktop must release the same click for a fresh launch.'
+  Assert-Startup ($script:pendingCdpSleeps.Count -eq 13 -and @(Get-CodexUsageDesktopProcesses).Count -eq 0) 'Confirm shutdown before launching.'
+  $script:pendingCdpSleeps.Clear()
+  $script:pendingCdpProcesses = @($oldProcess)
+  $script:shutdownPolls = 100
+  $failure = ''
+  try { [void](Wait-CodexUsagePendingCdpPort -ExitGraceMilliseconds 8000) } catch { $failure = $_.Exception.Message }
+  Assert-Startup ($failure -match 'PID 501' -and ($script:pendingCdpSleeps | Measure-Object -Sum).Sum -le 8000) 'A live residual must block another launch after one bounded grace period.'
+  $script:pendingReadyPort = 9335
+  Assert-Startup ((Wait-CodexUsagePendingCdpPort -ExitGraceMilliseconds 800) -eq 9335) 'Reuse a recovered port instead of starting another desktop.'
+  $script:pendingCdpSleeps.Clear()
+  $script:pendingCdpProbes.Clear()
+  $script:shutdownPolls = 0
 
   $freshProcess = [pscustomobject]@{
     ProcessId = 503; CreationDate = [DateTime]::UtcNow.AddSeconds(-2)
@@ -297,6 +313,8 @@ Assert-Startup (-not (Wait-CodexUsageCdpPort 9335 0 0)) 'A CDP deadline should r
   Assert-Startup (-not (Wait-CodexUsageCdpPort 9338 20 5000 $budgetCandidate)) 'A candidate that exits must end its wait.'
   Assert-Startup ($script:pendingCdpSleeps.Count -eq 1 -and $script:pendingCdpSleeps[0] -gt 0 -and $script:pendingCdpSleeps[0] -le 2000) 'Only the remaining creation-time budget may be slept, not a new full timeout.'
   Assert-Startup ($script:pendingCdpProbes.Count -eq 1) 'A process exit should stop before the next port probe.'
+  $script:pendingCdpProcesses = @($freshProcess)
+  Assert-Startup ((Wait-CodexUsagePendingCdpPort -ExitGraceMilliseconds 8000) -eq 0) 'A young desktop can also exit mid-wait without a stale error.'
 
   $script:pendingCdpProbes.Clear()
   $script:pendingCdpSleeps.Clear()
@@ -343,8 +361,6 @@ Assert-Startup (-not (Wait-CodexUsageCdpPort 9335 0 0)) 'A CDP deadline should r
     if ($Id -eq 65001 -and -not $script:shutdownMainClosed) {
       $process = [pscustomobject]@{ Id = 65001 }
       $process | Add-Member ScriptMethod CloseMainWindow {
-        $control = Get-CodexUsageRuntimeControl
-        if ($control.enabled) { throw 'Monitoring must be disabled before closing Codex.' }
         $script:shutdownMainClosed = $true
         return $true
       }
@@ -363,106 +379,12 @@ Assert-Startup (-not (Wait-CodexUsageCdpPort 9335 0 0)) 'A CDP deadline should r
       $shutdownProbe.Start()
       $unusedPort = ([Net.IPEndPoint]$shutdownProbe.LocalEndpoint).Port
     } finally { $shutdownProbe.Stop() }
-    . (Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\restore-monitor.ps1') -Port $unusedPort -DisableRuntime -CloseCodex -Reason test
+    . (Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\restore-monitor.ps1') -Port $unusedPort -CloseCodex -Reason test
     Assert-Startup $script:shutdownMainClosed 'The actual shutdown script must reach Codex closure.'
     Assert-Startup ($script:shutdownStopped.Contains(65002)) 'The monitor must stop after Codex closes.'
-    Assert-Startup (-not (Get-CodexUsageRuntimeControl).enabled) 'Exit must persist the disabled state.'
   } finally {
     $env:LOCALAPPDATA = $previousLocalAppData
     if (Test-Path -LiteralPath $shutdownTestRoot) { Remove-Item -LiteralPath $shutdownTestRoot -Recurse -Force }
   }
 }
-# Run the real supervisor loop with process/port snapshots. These scenarios
-# never open, close or restart the user's desktop.
-& {
-  $supervisorPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'scripts\runtime-supervisor.ps1'
-  $tokens = $null
-  $errors = $null
-  $ast = [Management.Automation.Language.Parser]::ParseFile($supervisorPath, [ref]$tokens, [ref]$errors)
-  foreach ($name in @('Test-CodexUsageMainProcessIdentity', 'Invoke-CodexUsageSupervision')) {
-    $definition = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
-    . ([scriptblock]::Create($definition.Extent.Text))
-  }
-  $Port = 9335
-  $PollMilliseconds = 0
-  $NativeGraceMilliseconds = 0
-  $CdpStartupTimeoutSeconds = 1
-  $CloseTimeoutSeconds = 1
-  $MaxHandoffsPerWindow = 2
-  $HandoffWindowSeconds = 300
-  $MonitorRetrySeconds = 20
-  function Write-CodexUsageSupervisorLog($Message) {}
-  function Write-CodexUsageSupervisorState($State) { $script:supervisionStates.Add($State.phase) }
-  function Start-Sleep($Milliseconds) { $script:supervisionFrame++ }
-  function Get-CodexUsageRuntimeControl { return [pscustomobject]@{ enabled = $script:supervisionFrame -lt $script:supervisionFrames.Count } }
-  function Get-CodexUsageMainCodexProcesses {
-    if ($script:launchedInFrame -eq $script:supervisionFrame) { return $script:replacement }
-    return $script:supervisionFrames[$script:supervisionFrame].Mains
-  }
-  function Resolve-CodexUsageCdpPort($Port) { if ($script:supervisionFrames[$script:supervisionFrame].Ready) { return 9335 }; return 0 }
-  function Get-CimInstance($ClassName, $Filter, $ErrorAction) {
-    if ($script:identityChanged) { return $null }
-    return Get-CodexUsageMainCodexProcesses | Where-Object { $Filter -eq "ProcessId = $($_.ProcessId)" }
-  }
-  function Get-Process($Id, $ErrorAction) {
-    $process = [pscustomobject]@{ MainWindowHandle = [IntPtr]$script:nativeWindow }
-    $process | Add-Member ScriptMethod Refresh {}
-    $process | Add-Member ScriptMethod CloseMainWindow { $script:supervisionCloses++; return $script:closeAccepted }
-    return $process
-  }
-  function Wait-CodexUsageMainProcessExit($ProcessId, $TimeoutSeconds) { return $true }
-  function Stop-CodexUsageCodexProcessGeneration { throw 'These scenarios must not force-stop a process.' }
-  function Resolve-CodexUsageAvailablePort($PreferredPort) { return $PreferredPort }
-  function Start-CodexUsagePackagedCodex($Port) {
-    $script:supervisionLaunches++
-    $script:launchedInFrame = $script:supervisionFrame
-    return [pscustomobject]@{ ProcessId = $script:replacement.ProcessId; Port = $Port }
-  }
-  function Start-CodexUsageSupervisedMonitor($CandidatePort) { return [ordered]@{ phase = 'monitoring'; port = $CandidatePort } }
-  function Invoke-SupervisionScenario($Frames, $Replacement = $null, [int]$Window = 1, [bool]$CloseAccepted = $true, [bool]$IdentityChanged = $false) {
-    $script:supervisionFrames = $Frames
-    $script:supervisionFrame = 0
-    $script:replacement = $Replacement
-    $script:launchedInFrame = -1
-    $script:nativeWindow = $Window
-    $script:closeAccepted = $CloseAccepted
-    $script:identityChanged = $IdentityChanged
-    $script:supervisionLaunches = 0
-    $script:supervisionCloses = 0
-    $script:supervisionStates = [Collections.Generic.List[string]]::new()
-    Invoke-CodexUsageSupervision
-  }
-  $native = [pscustomobject]@{ ProcessId = 701; CreationDate = [DateTime]::UtcNow.AddMinutes(-5); HasCdpArgument = $false }
-  $cdp = [pscustomobject]@{ ProcessId = 702; CreationDate = [DateTime]::UtcNow.AddMinutes(-5); HasCdpArgument = $true }
-  $withoutFlag = [pscustomobject]@{ ProcessId = 703; CreationDate = [DateTime]::UtcNow.AddMinutes(-4); HasCdpArgument = $false }
-  $empty = @{ Mains = @(); Ready = $false }
-  $nativeFrame = @{ Mains = @($native); Ready = $false }
-
-  Invoke-SupervisionScenario @(@{ Mains = @($cdp); Ready = $true }, @{ Mains = @($native, $cdp); Ready = $false }, $empty)
-  Assert-Startup ($script:supervisionLaunches -eq 0 -and $script:supervisionCloses -eq 0) 'Normal quit, missing pages and transient native launches must never restart a managed generation.'
-  Assert-Startup ($script:supervisionStates.Contains('cdp-unavailable') -and $script:supervisionStates.Contains('waiting-for-codex')) 'A missing CDP page must transition to waiting for the next user launch.'
-
-  Invoke-SupervisionScenario @($nativeFrame, @{ Mains = @($withoutFlag); Ready = $false }, @{ Mains = @($withoutFlag); Ready = $false }, @{ Mains = @($withoutFlag); Ready = $true }, $empty) $withoutFlag
-  Assert-Startup ($script:supervisionLaunches -eq 1 -and $script:supervisionCloses -eq 1) 'One native handoff must stay at one launch even beyond the CDP deadline or without a reported flag.'
-  Assert-Startup ($script:supervisionStates.Contains('monitoring')) 'A delayed page must connect without another desktop launch.'
-
-  foreach ($scenario in @(@{ Window = 0 }, @{ CloseAccepted = $false }, @{ IdentityChanged = $true })) {
-    Invoke-SupervisionScenario @($nativeFrame, $empty) @scenario
-    Assert-Startup ($script:supervisionLaunches -eq 0) 'A closed window or vanished native process must cancel the handoff.'
-  }
-}
-
-& {
-  $script:desktopCreates = 0
-  $script:existingDesktop = @()
-  function Get-CodexUsageMainCodexProcesses { return $script:existingDesktop }
-  function Start-CodexUsageDesktopProcess($Port) {
-    $script:desktopCreates++
-    $script:existingDesktop = @([pscustomobject]@{ ProcessId = 704; HasCdpArgument = $true; CommandLine = 'ChatGPT.exe --remote-debugging-port=9340' })
-    return [pscustomobject]@{ ProcessId = 704; Port = 9340 }
-  }
-  $first = Start-CodexUsagePackagedCodex -Port 9340
-  $second = Start-CodexUsagePackagedCodex -Port 9335
-  Assert-Startup ($script:desktopCreates -eq 1 -and $first.ProcessId -eq $second.ProcessId -and $second.Port -eq 9340) 'Repeated startup entrypoints must reuse the actual generation and CDP port.'
-}
-Write-Host 'PASS: startup recovery, shutdown order, single native handoff, normal quit, slow CDP and shared desktop launch.'
+Write-Host 'PASS: startup recovery, slow CDP and shutdown order.'

@@ -63,7 +63,6 @@ if (-not $activePort) {
   }
   $Port = Resolve-CodexUsageAvailablePort -PreferredPort $Port
   $launch = Start-CodexUsagePackagedCodex -Port $Port
-  $Port = $launch.Port
   if (-not (Wait-CodexUsageCdpPort -Port $Port -ProcessId $launch.ProcessId)) { throw "Codex 调试端口 $Port 未就绪（PID $($launch.ProcessId)）；启动进程已退出或超过 180 秒启动期限，可能存在启动残留。脚本未结束 Codex，请正常退出后重试。" }
   $activePort = $Port
 }
@@ -80,28 +79,24 @@ if (-not $Replace) {
     $liveCandidate = Get-CodexUsageInjectorById $candidate.ProcessId
     if (-not $liveCandidate -or $liveCandidate.InjectorPath -ne $currentInjectorPath -or $liveCandidate.Port -ne $Port) { continue }
     if ($candidateVerified) {
+      $state | Add-Member -NotePropertyName desktop -NotePropertyValue (Get-CodexUsageUpdateIdentity $Port) -Force
       $state | Add-Member -NotePropertyName startupPhase -NotePropertyValue 'ready' -Force
       $state | Add-Member -NotePropertyName startupVerifiedAt -NotePropertyValue (Get-Date).ToString('o') -Force
       Write-CodexUsageState $state
       Complete-CodexUsagePendingUpdate $currentInjectorPath
       Stop-CodexUsagePreviousInjectors $owned $candidate.ProcessId $true
+      Remove-CodexUsageExpiredLogs $state
       Write-Host "Codex 用量监视器已在端口 $Port 运行（PID $($candidate.ProcessId)）。"
       return
     }
-    if (-not (Test-CodexUsageInjectorStartupExpired $state)) {
-      $state | Add-Member -NotePropertyName startupPhase -NotePropertyValue 'waiting-ui' -Force
-      Write-CodexUsageState $state
-      Write-Host "监视器后台正在等待 Codex 界面就绪（端口 $Port，PID $($candidate.ProcessId)）；已复用等待中的后台，不重复启动。"
-      return
-    }
-    Write-Warning "监视器后台超过 180 秒没有有效心跳，将启动替代后台（旧 PID $($candidate.ProcessId)）。"
+    Write-Host "监视器后台正在等待 Codex 界面就绪（端口 $Port，PID $($candidate.ProcessId)）；已复用等待中的后台，不重复启动。"
+    return
   }
 }
 
-$env:CODEX_USAGE_DESKTOP_QUEUE_CLI = Resolve-CodexUsageDesktopQueueCliPath -Port $Port
 if ($Foreground) {
   if ($owned.Count -gt 0) { throw '已有监视器后台正在运行；前台诊断不会结束它。如需更新，请使用不带 -Foreground 的 -Replace。' }
-  & $node $injector --watch --port $Port --monitor-only
+  & $node --optimize-for-size $injector --watch --port $Port --monitor-only
   exit $LASTEXITCODE
 }
 
@@ -109,7 +104,7 @@ New-Item -ItemType Directory -Force -Path $CodexUsageStateRoot | Out-Null
 $launchId = "$PID-$(Get-Date -Format 'yyyyMMddHHmmssfff')"
 $stdoutPath = Join-Path $CodexUsageStateRoot "injector-$launchId.log"
 $stderrPath = Join-Path $CodexUsageStateRoot "injector-$launchId-error.log"
-$arguments = @("`"$injector`"", '--watch', '--port', "$Port", '--monitor-only')
+$arguments = @('--optimize-for-size', "`"$injector`"", '--watch', '--port', "$Port", '--monitor-only')
 $daemon = Start-Process -FilePath $node -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
 
 $verified = $false
@@ -131,10 +126,11 @@ try {
   Write-CodexUsageState ([ordered]@{
     schemaVersion = 2
     runtimeVersion = $CodexUsageVersion
+    desktop = Get-CodexUsageUpdateIdentity $Port
     port = $Port
     injectorPid = $daemon.Id
     injectorPath = $currentInjectorPath
-    startedAt = $daemon.StartTime.ToString('o')
+    startedAt = (Get-Date).ToString('o')
     stdoutPath = $stdoutPath
     stderrPath = $stderrPath
     startupPhase = $startupPhase
@@ -153,6 +149,7 @@ if (-not $verified) {
   return
 }
 Complete-CodexUsagePendingUpdate $currentInjectorPath
+Remove-CodexUsageExpiredLogs $state
 Write-Host "Codex 用量监视器已启动：端口 $Port，PID $($daemon.Id)。"
 } finally {
   if ($mutexAcquired) { try { $mutex.ReleaseMutex() } catch {} }

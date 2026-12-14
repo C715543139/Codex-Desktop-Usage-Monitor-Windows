@@ -12,20 +12,19 @@
   } = modules.constants;
   const { createTranslator } = modules.i18n;
   const { findPlacement, configurePosition, clearPlacement } = modules.placement;
-  const isVisible = (node) => {
-    const rect = node?.getBoundingClientRect?.();
-    return Boolean(rect && rect.width > 0 && rect.height > 0);
-  };
-  const SESSION_METRIC_IDS = new Set(["currentStatus", "executionTime", "autoResume", "currentTaskTokens", "lastTurnTokens", "cacheHitRate", "lastTurnCacheHitRate", "contextCompactions"]);
   const SESSION_METRIC_FALLBACKS = [
     { id: "currentTaskTokens", label: "当前会话累计 Token", display: "会话 --", value: "--", defaultVisible: true },
     { id: "lastTurnTokens", label: "上次回答消耗 Token", display: "上次回答 --", value: "--", defaultVisible: false },
     { id: "cacheHitRate", label: "总缓存命中率", display: "总缓存 --", value: "--", defaultVisible: false },
     { id: "lastTurnCacheHitRate", label: "上次回答缓存命中率", display: "上次缓存 --", value: "--", defaultVisible: false },
+    { id: "lastOutputSpeed", label: "输出速度", display: "速度 --", value: "--", defaultVisible: false },
+    { id: "firstTokenLatency", label: "首字延迟", display: "首字 --", value: "--", defaultVisible: false },
+    { id: "turnOutputSpeed", label: "综合速度", display: "均速 --", value: "--", defaultVisible: false },
     { id: "contextCompactions", label: "自动压缩上下文次数", display: "压缩 --", value: "--", defaultVisible: false },
     { id: "executionTime", label: "执行总耗时", display: "耗时 --", value: "--", durationMs: null, defaultVisible: false },
     { id: "autoResume", label: "额度恢复续跑", display: "续跑 --", value: "--", defaultVisible: false },
   ];
+  const SESSION_METRIC_IDS = new Set(["currentStatus", ...SESSION_METRIC_FALLBACKS.map(({ id }) => id)]);
   const DEFAULT_METRIC_SELECTIONS = Object.freeze({
     session: Object.freeze(["currentTaskTokens"]),
     official: Object.freeze(["secondaryRemaining"]),
@@ -110,6 +109,9 @@
       estimated: item.estimated === true,
       incomplete: item.incomplete === true,
       running: item.running === true,
+      waiting: item.waiting === true,
+      upperBound: item.upperBound === true || String(item.value).startsWith("≤"),
+      outputTokens: Number.isSafeInteger(item.outputTokens) && item.outputTokens > 0 ? item.outputTokens : null,
       sampledAt: typeof item.sampledAt === "string" && Number.isFinite(Date.parse(item.sampledAt)) ? item.sampledAt : null,
       resetsAt: finiteNumber(item.resetsAt) && Number(item.resetsAt) > 0 ? Number(item.resetsAt) : null,
       defaultVisible: Boolean(item.defaultVisible),
@@ -118,7 +120,7 @@
   const normalizeLatestActivity = (value) => {
     const source = value && typeof value === "object" && !Array.isArray(value) ? value : null;
     if (!source) return null;
-    const text = typeof source.text === "string" ? source.text.replace(/\s+/g, " ").trim().slice(0, 500) : "";
+    const text = typeof source.text === "string" ? source.text.trim() : "";
     const createdAt = finiteNumber(source.createdAt) ? Number(source.createdAt) : null;
     const sourceUrl = typeof source.sourceUrl === "string" && /^https:\/\/(?:www\.)?x\.com\/thsottiaux\/status\/\d{6,24}$/i.test(source.sourceUrl)
       ? source.sourceUrl
@@ -244,12 +246,10 @@
     return String(Math.round(number));
   };
   const formatLocalizedTokenUnit = (value, language) => {
-    const text = String(value ?? "--");
-    const approximate = text.startsWith("≈");
-    const raw = approximate ? text.slice(1).trim() : text;
+    const raw = String(value ?? "--").replace(/^[≈=]\s*/, "");
     const number = parseTokenUnit(raw);
-    if (number === null) return text;
-    return `${approximate ? "≈" : ""}${language === "en" ? formatEnglishTokenUnit(raw) : formatChineseTokenUnit(number)}`;
+    if (number === null) return raw;
+    return language === "en" ? formatEnglishTokenUnit(raw) : formatChineseTokenUnit(number);
   };
   const formatReset = (timestamp) => {
     if (!timestamp) return "重置时间未知";
@@ -475,6 +475,9 @@
         defaultVisible: true,
       });
     }
+    for (const id of ["freeResetCount", "freeResetExpiresAt"]) {
+      if (metricById.has(id)) rows.push(metricById.get(id));
+    }
     for (const [id, label, compactLabel] of [
       ["todayTokens", "今日 Token", "今日"],
       ["last7DaysTokens", "近7天 Token", "近7天"],
@@ -488,6 +491,9 @@
         ? String(Math.max(0, Math.round(numericValue)))
         : value;
       rows.push({ id, label, display: `${compactLabel} ${displayValue}`, value: displayValue, defaultVisible: false });
+    }
+    for (const id of ["currentStreakDays", "longestStreakDays"]) {
+      if (metricById.has(id)) rows.push(metricById.get(id));
     }
     return rows;
   };
@@ -802,16 +808,13 @@
     .usage-tibo-activity-label { min-width: 0; overflow: hidden; font-size: 10px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
     .usage-tibo-activity-link { flex: 0 0 auto; color: inherit; font-size: 9px; font-weight: 600; opacity: .62; text-underline-offset: 2px; }
     .usage-tibo-activity-text {
-      display: -webkit-box;
       margin-top: 4px;
-      overflow: hidden;
+      white-space: pre-wrap;
       font-size: 10px;
       font-weight: 500;
       line-height: 1.38;
       opacity: .78;
       overflow-wrap: anywhere;
-      -webkit-box-orient: vertical;
-      -webkit-line-clamp: 3;
     }
     .usage-tibo-activity-time { display: block; margin-top: 3px; overflow: hidden; font-size: 9px; opacity: .5; text-overflow: ellipsis; white-space: nowrap; }
     .usage-column-brand {
@@ -1016,14 +1019,14 @@
 
   const compactSummaryDisplay = (metric) => {
     let display = String(metric?.display ?? "").replace(/\s+/g, "");
-    if (/(?:Reset|nextRefreshAt)$/.test(String(metric?.id ?? ""))) {
+    if (/(?:Reset|nextRefreshAt|freeResetExpiresAt)$/.test(String(metric?.id ?? ""))) {
       display = display.replace(/(\d{2}-\d{2})(\d{2}:\d{2})/, "$1 $2").replace(/后$/, "");
     }
     return display;
   };
   const minimalSummaryDisplay = (metric) => {
     let value = String(metric?.value ?? "--").replace(/\s+/g, "");
-    if (/(?:Reset|nextRefreshAt)$/.test(String(metric?.id ?? ""))) {
+    if (/(?:Reset|nextRefreshAt|freeResetExpiresAt)$/.test(String(metric?.id ?? ""))) {
       value = value.replace(/(\d{2}-\d{2})(\d{2}:\d{2})/, "$1 $2").replace(/后$/, "");
     }
     return value;
@@ -1032,13 +1035,27 @@
     ? MAX_MINIMAL_SELECTED_METRICS
     : MAX_SELECTED_METRICS;
 
-  const executionTimeDisplay = (metric, t, now = Date.now()) => {
-    if (!finiteNumber(metric?.durationMs)) return "--";
+  const summaryDisplay = (metric, minimal, density) => minimal
+    ? minimalSummaryDisplay(metric)
+    : density === "normal" ? metric?.display : compactSummaryDisplay(metric);
+  const timedSessionIds = new Set(["executionTime", "firstTokenLatency", "turnOutputSpeed", "lastOutputSpeed"]);
+  const timedSessionValue = (metric, t, now = Date.now()) => {
+    // Only the wait clock and turn average can change between usage snapshots.
+    // Never extrapolate the token count or the most recent model call's speed.
+    const waiting = metric.id === "firstTokenLatency" && metric.waiting;
+    const averaging = metric.id === "turnOutputSpeed" && metric.outputTokens !== null;
+    if (metric.id !== "executionTime" && !(metric.running && (waiting || averaging))) {
+      return String(metric.value || "--").replace(/^[≈=≤]\s*/, "");
+    }
+    if (!finiteNumber(metric.durationMs)) return "--";
     const sampledAt = Date.parse(metric.sampledAt);
     const elapsed = metric.running && Number.isFinite(sampledAt) ? Math.max(0, now - sampledAt) : 0;
     // Stop extrapolating if the local data feed disappears. A later snapshot
     // reconciles this estimate; never turn a disconnected monitor into a clock.
-    const seconds = Math.floor((Number(metric.durationMs) + Math.min(elapsed, 60000)) / 1000);
+    const elapsedMs = Number(metric.durationMs) + Math.min(elapsed, 60000);
+    if (waiting) return `…${(elapsedMs / 1000).toFixed(1)}s`;
+    if (averaging) return elapsedMs > 0 ? `${(metric.outputTokens * 1000 / elapsedMs).toFixed(1)} tok/s` : "--";
+    const seconds = Math.floor(elapsedMs / 1000);
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor(seconds / 60) % 60;
     const rest = seconds % 60;
@@ -1046,8 +1063,11 @@
     const units = t.language === "en" ? ["h", "m", "s"] : ["时", "分", "秒"];
     const duration = hours ? `${hours}${units[0]}${pad(minutes)}${units[1]}${pad(rest)}${units[2]}`
       : minutes ? `${minutes}${units[1]}${pad(rest)}${units[2]}` : `${rest}${units[2]}`;
-    return `${metric.estimated || metric.running ? "≈" : ""}${duration}${metric.incomplete || elapsed > 60000 ? "+" : ""}`;
+    return `${duration}${metric.incomplete || elapsed > 60000 ? "+" : ""}`;
   };
+
+  const summaryTooltip = (source, label, value, hint) =>
+    [`${source} · ${label} · ${value || "--"}`, hint].filter(Boolean).join("\n");
 
   const updateCountdowns = (host, value) => {
     if (!host?.shadowRoot) return;
@@ -1067,16 +1087,30 @@
     else if (wasDisconnected) host.shadowRoot.querySelector(".usage-summary")?.setAttribute("aria-label", t("displayedItems", {
       count: host.shadowRoot.querySelectorAll('.usage-summary-item[data-metric]').length,
     }));
-    const duration = usage.sources.session?.metrics.find((metric) => metric.id === "executionTime") || { durationMs: null };
-    {
-      const text = executionTimeDisplay(duration, t, now);
-      const hint = `${t.metric("executionTime")}：${text} · ${t("executionTimeHint")}`;
-      const detail = host.shadowRoot.querySelector('[data-duration-value]');
+    const editing = host.shadowRoot.activeElement?.closest(".usage-config-form,.usage-auto-resume-field");
+    for (const id of timedSessionIds) {
+      const metric = usage.sources.session?.metrics.find((item) => item.id === id) || { id };
+      if (!editing && !metric.running && id !== "executionTime") continue;
+      const text = timedSessionValue(metric, t, now);
+      const hint = t.metricHint(id, "session", metric);
+      const selector = `[data-source="session"][data-metric="${id}"]`;
+      const input = host.shadowRoot.querySelector(`input${selector}`);
+      const row = input?.closest(".usage-detail-row");
+      const detail = row?.querySelector(".usage-detail-value");
       setText(detail, text);
-      if (detail) detail.title = hint;
-      const summary = host.shadowRoot.querySelector('.usage-summary-item[data-source="session"][data-metric="executionTime"]');
-      setText(summary, settings.minimalMode ? text : `${t.compact("executionTime")}${host.dataset.density === "normal" ? " " : ""}${text}`);
-      if (summary) summary.title = hint;
+      // While an editor has focus, render() keeps the existing rows mounted.
+      if (row && row.title !== hint) {
+        row.title = hint;
+        detail.title = hint;
+        input.setAttribute("aria-description", hint);
+      }
+      const summary = host.shadowRoot.querySelector(`.usage-summary-item${selector}`);
+      if (summary) {
+        const display = `${t.compact(id)} ${text}`;
+        setText(summary, summaryDisplay({ id, value: text, display }, settings.minimalMode, host.dataset.density));
+        const title = summaryTooltip(t("session"), t.metric(id), text, hint);
+        if (summary.title !== title) summary.title = title;
+      }
     }
     const remainingMs = finiteNumber(usage.nextRefreshAt)
       ? Math.max(0, Number(usage.nextRefreshAt) - now)
@@ -1265,7 +1299,8 @@
     return errors;
   };
 
-  const render = (host, value, forceColumns = false, officialReset = false) => {
+  const columnSnapshots = new WeakMap();
+  const render = (host, value, forceColumns = false, { refresh, threadChanged } = {}) => {
     if (!host?.shadowRoot) return;
     const usage = normalizeUsage(value);
     const settings = loadSettings();
@@ -1307,14 +1342,16 @@
             queued: "autoResumeQueuedValue", sent: "autoResumeSentValue",
           }[usage.autoResume.status] || "autoResumeOn");
           const value = metric.id === "autoResume" ? t(autoResumeValueKey)
-            : metric.id === "executionTime" ? executionTimeDisplay(metric, t)
+            : source.accountType === "session" && timedSessionIds.has(metric.id) ? timedSessionValue(metric, t)
             : metric.id === "requestStatus" ? localizedStatus
+            : ["freeResetCount", "currentStreakDays", "longestStreakDays"].includes(metric.id) ? t.subscriptionCount(metric.id, metric.value)
             : metric.id.endsWith("Tokens") ? formatLocalizedTokenUnit(metric.value, t.language)
               : metric.value;
           return {
             ...metric,
             value,
             label: t.metric(metric.id, metric.label),
+            hint: t.metricHint(metric.id, source.accountType, metric),
             display: `${t.compact(metric.id, metric.label)} ${value || "--"}`,
           };
         }),
@@ -1364,19 +1401,21 @@
       : selected.length >= 7 || (selected.length >= 5 && availableWidth < 280)
         ? "packed" : selected.length >= 5 ? "dense" : "normal";
     host.dataset.minimal = String(settings.minimalMode);
-    const summaryDisplay = (metric) => settings.minimalMode
-      ? minimalSummaryDisplay(metric)
-      : host.dataset.density === "normal" ? metric?.display : compactSummaryDisplay(metric);
     const shadow = host.shadowRoot;
     const refreshRing = shadow.querySelector(".usage-refresh-ring");
-    if (refreshRing) refreshRing.hidden = !settings.countdownVisualization;
+    if (refreshRing) {
+      refreshRing.hidden = !settings.countdownVisualization;
+      refreshRing.title = t("refreshHint");
+    }
     const summaryRoot = shadow.querySelector(".usage-summary-items");
     if (summaryRoot) {
       const items = selected.length ? selected : [{ source: null, metric: { display: t("usageUnavailable") } }];
-      summaryRoot.replaceChildren(...items.map(({ source, metric }) => {
-        const item = document.createElement("span");
-        item.className = "usage-summary-item";
-        if (metric.id === "autoResume") {
+      const reusable = refresh && items.length === summaryRoot.children.length && items.every(({ source, metric }, index) =>
+        summaryRoot.children[index].dataset.source === source?.id && summaryRoot.children[index].dataset.metric === metric.id);
+      const renderedItems = items.map(({ source, metric }, index) => {
+        const item = reusable ? summaryRoot.children[index] : document.createElement("span");
+        if (!reusable) item.className = "usage-summary-item";
+        if (!reusable && metric.id === "autoResume") {
           item.classList.add("usage-summary-auto-resume");
           if (!settings.minimalMode) item.append(document.createTextNode(t.compact("autoResume", metric.label)));
           const toggle = document.createElement("label");
@@ -1386,28 +1425,35 @@
           toggleInput.type = "checkbox";
           toggleInput.dataset.setting = "autoResume";
           toggleInput.dataset.summarySetting = "autoResume";
-          toggleInput.checked = currentAutoResume.enabled;
-          toggleInput.disabled = !usage.currentThreadId;
           toggleInput.setAttribute("aria-label", t("autoResume"));
           const track = document.createElement("span");
           track.className = "usage-toggle-track";
           track.setAttribute("aria-hidden", "true");
           toggle.append(toggleInput, track);
           item.append(toggle);
-        } else item.textContent = summaryDisplay(metric);
+        }
+        if (metric.id === "autoResume") {
+          const toggleInput = item.querySelector("input");
+          toggleInput.checked = currentAutoResume.enabled;
+          toggleInput.disabled = !usage.currentThreadId;
+        } else setText(item, summaryDisplay(metric, settings.minimalMode, host.dataset.density));
         if (source) {
-          item.dataset.source = source.id;
-          item.dataset.metric = metric.id;
-          item.title = `${source.label} · ${metric.label}：${metric.value || "--"}`;
+          if (!reusable) {
+            item.dataset.source = source.id;
+            item.dataset.metric = metric.id;
+          }
+          const title = summaryTooltip(source.label, metric.label, metric.value, metric.hint);
+          if (item.title !== title) item.title = title;
         }
         return item;
-      }));
+      });
+      if (!reusable) summaryRoot.replaceChildren(...renderedItems);
     }
     shadow.querySelector(".usage-summary")?.setAttribute("aria-label", t("displayedItems", { count: selected.length }));
     shadow.querySelector(".usage-popover")?.setAttribute("aria-label", t("displaySettings"));
     const columns = shadow.querySelector(".usage-columns");
     const editing = shadow.activeElement?.closest?.(".usage-config-form,.usage-auto-resume-field");
-    if (columns && (forceColumns || !editing || officialReset)) {
+    if (columns && (forceColumns || !editing || refresh)) {
       const visibleSources = sources.filter((source) => {
         if (["api-account", "api-key"].includes(source.accountType)) return settings.showApiColumns;
         if (source.accountType === "forecast") return settings.showResetForecast;
@@ -1418,9 +1464,24 @@
       host.dataset.columnCount = String(visibleSources.length);
       columns.style.setProperty("--usage-column-count", String(visibleSources.length));
       const selectedKeys = new Set(selected.map((item) => `${item.source.id}:${item.metric.id}`));
-      const onlyOfficial = officialReset && editing && !forceColumns;
-      const refreshed = (onlyOfficial ? visibleSources.filter(source => source.id === "official") : visibleSources).map((source) => {
+      // Keep other columns live while the user types. Ordinary usage refreshes
+      // should not remove unrelated controls or restart their hover timers.
+      const partial = refresh && !settingsChanged && columns.children.length === visibleSources.length &&
+        visibleSources.every((source, index) => columns.children[index].dataset.source === source.id);
+      const refreshed = visibleSources.map((source, index) => {
+        const previous = columns.children[index];
+        if (partial && editing && previous.contains(editing) && !(threadChanged && source.id === "session")) {
+          columnSnapshots.delete(previous);
+          return null;
+        }
+        const snapshot = JSON.stringify([
+          source.label, source.status, source.error, source.latestActivity, source.resetMethod, source.accountType,
+          source.metrics.map(metric => [metric.id, metric.label, metric.value, metric.resetsAt, metric.running, metric.detail]),
+          source.id === "session" ? [usage.currentThreadId, usage.autoResume] : null, [...selectedKeys],
+        ]);
+        if (partial && columnSnapshots.get(previous) === snapshot) return null;
         const column = document.createElement("section");
+        columnSnapshots.set(column, snapshot);
         column.className = "usage-column";
         column.dataset.status = source.status;
         column.dataset.source = source.id;
@@ -1457,12 +1518,14 @@
             const checked = selectedKeys.has(key);
             const row = document.createElement("div");
             row.className = "usage-detail-row";
+            if (metric.hint) row.title = metric.hint;
             const select = document.createElement("label");
             select.className = "usage-detail-select";
             const input = document.createElement("input");
             input.type = "checkbox";
             input.dataset.source = source.id;
             input.dataset.metric = metric.id;
+            if (metric.hint) input.setAttribute("aria-description", metric.hint);
             input.checked = checked;
             input.disabled = !checked && selected.length >= selectedLimit;
             const label = document.createElement("span");
@@ -1470,7 +1533,7 @@
             label.textContent = metric.label;
             select.append(input, label);
             if (metric.id === "autoResume") {
-              const statusKey = {
+              const statusKey = !currentAutoResume.enabled ? "autoResumeOff" : {
                 waiting: "autoResumeWaiting",
                 sending: "autoResumeSending",
                 queued: "autoResumeQueued",
@@ -1478,13 +1541,13 @@
               }[usage.autoResume.status] || "autoResumeIdle";
               const toggle = document.createElement("label");
               toggle.className = "usage-inline-toggle";
-              toggle.title = t(statusKey);
+              toggle.title = `${metric.label} · ${t(statusKey)}\n${metric.hint}`;
               const toggleInput = document.createElement("input");
               toggleInput.type = "checkbox";
               toggleInput.dataset.setting = "autoResume";
               toggleInput.checked = currentAutoResume.enabled;
               toggleInput.disabled = !usage.currentThreadId;
-              toggleInput.title = t(statusKey);
+              toggleInput.title = toggle.title;
               toggleInput.setAttribute("aria-label", t("autoResume"));
               const track = document.createElement("span");
               track.className = "usage-toggle-track";
@@ -1508,6 +1571,7 @@
                 children.push(note);
               }
               field.className = "usage-auto-resume-field";
+              field.title = t("autoResumeMessageHint");
               const fieldLabel = document.createElement("span");
               fieldLabel.className = "usage-auto-resume-label";
               fieldLabel.textContent = t("autoResumeMessage");
@@ -1533,6 +1597,7 @@
               }
               const shared = document.createElement("label");
               shared.className = "usage-inline-toggle usage-shared-resume";
+              shared.title = t("autoResumeSharedHint");
               const sharedLabel = document.createElement("span");
               sharedLabel.textContent = t("autoResumeSharedMessage");
               const sharedInput = document.createElement("input");
@@ -1558,7 +1623,9 @@
               reset.textContent = t("resetsAt", { value: formatReset(metric.resetsAt) });
               metricValueNode.append(reset, document.createTextNode(` · ${valueText}`));
             } else metricValueNode.textContent = valueText;
-            metricValueNode.title = metric.detail || metricValueNode.textContent;
+            // The full model name can be clipped in a narrow column.
+            metricValueNode.title = metric.id === "lastModel" && metric.value && metric.value !== "--"
+              ? `${metric.value}\n${metric.hint}` : metric.hint || metric.detail || metricValueNode.textContent;
             row.append(select, metricValueNode);
             children.push(row);
           }
@@ -1692,6 +1759,7 @@
           separator.textContent = "·";
           const countdown = document.createElement("span");
           countdown.className = "usage-refresh-countdown";
+          countdown.title = t("refreshHint");
           countdown.textContent = t("refreshIn", { seconds: "--" });
           const actions = document.createElement("div");
           actions.className = "usage-column-actions";
@@ -1718,8 +1786,9 @@
         }
         return column;
       });
-      if (onlyOfficial) columns.querySelector('[data-source="official"]')?.replaceWith(refreshed[0]);
-      else columns.replaceChildren(...refreshed);
+      if (partial) {
+        refreshed.forEach((column, index) => { if (column) columns.children[index].replaceWith(column); });
+      } else columns.replaceChildren(...refreshed);
     }
     updateCountdowns(host, usage);
     host.dataset.rendered = "true";
@@ -1736,7 +1805,6 @@
   let preferredComposer = null;
   const ensure = () => {
     const state = window[STATE_KEY];
-    if (preferredComposer && (!preferredComposer.isConnected || !isVisible(preferredComposer))) preferredComposer = null;
     const placement = findPlacement(HOST_ID, preferredComposer);
     if (!placement.composer) {
       preferredComposer = null;
@@ -2113,11 +2181,11 @@
     },
     updateUsage(value) {
       const usage = preserveMetricsWhileLoading(this.usage, normalizeUsage(value));
-      const officialReset = usage.sources.official.status === "loading" && usage.sources.official.fetchedAt === null;
+      const threadChanged = this.usage.currentThreadId !== usage.currentThreadId;
       this.usage = usage;
       window[USAGE_KEY] = usage;
       const host = ensure();
-      if (host) render(host, usage, false, officialReset);
+      if (host) render(host, usage, false, { refresh: true, threadChanged });
       return true;
     },
     monitorControlResult(requestId, result) {

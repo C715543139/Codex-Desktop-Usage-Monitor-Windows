@@ -1,10 +1,119 @@
 import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { createDesktopRecovery, desktopIdle, handoffTime, recentHandoff } from "../scripts/desktop-recovery.mjs";
 import vm from "node:vm";
-import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { backendHeartbeatExpression, backendVerificationExpression, CdpSession, createMonitorStopController, nextEndpointLoss, runOnce } from "../scripts/injector.mjs";
+import { backendHeartbeatExpression, backendVerificationExpression, CdpSession, createMonitorStopController, nextEndpointLoss, pollMonitorWindows, runOnce, sendUsage } from "../scripts/injector.mjs";
+import { syncWindowThread } from "../scripts/current-thread.mjs";
 
 const now = Date.now();
+{
+  const local = await fs.mkdtemp(path.join(os.tmpdir(), "monitor-recovery-"));
+  try {
+    const time = new Date(now).toISOString();
+    const family = "OpenAI.Codex_2p2nqsd0c76g0";
+    const desktop = { version: "26.1.2.3", processId: 456 };
+    const event = time + " info [windows-updater] Windows update attempt family=" + family +
+      " from=" + desktop.version + " handoffAtMs=" + now + " outcome=handoff source=store trigger=user";
+    for (const invalid of ["quit", event.replace("handoff ", "accepted "), event.replace("trigger=user", "trigger=background"),
+        event.replace(time, new Date(now+60000).toISOString()), event.replace(family,"Other")]) {
+      assert.equal(handoffTime(invalid, now, desktop.version), null);
+    }
+    assert.equal(handoffTime(event, now + 70000, desktop.version), null);
+    const idleEvent = event.replace("trigger=user", "trigger=idle");
+    assert.equal(handoffTime(idleEvent, now, desktop.version), now);
+    assert.equal(handoffTime(idleEvent, now, "26.1.2.4"), null);
+    assert.equal(handoffTime(idleEvent.replace(time, new Date(now+6000).toISOString()), now, desktop.version), null);
+    const logs = path.join(local, "Packages", family, "LocalCache", "Local", "Codex", "Logs", ...time.slice(0,10).split("-"));
+    await fs.mkdir(logs, {recursive:true});
+    const desktopLog = path.join(logs, "codex-desktop-fixture-456-t0-i1-000000-0.log");
+    await fs.writeFile(desktopLog, "x".repeat(70000) + "\n" + event);
+    assert.equal(await recentHandoff(local, {...desktop, processId: 123}, now), null);
+    assert.equal(await recentHandoff(local, desktop, now), now);
+    const state = path.join(local, "CodexUsageMonitor");
+    await fs.mkdir(state);
+    await fs.writeFile(path.join(state,"state.json"), JSON.stringify({injectorPid:process.pid, desktop, port:9335}));
+    const launches = [];
+    let clock = now + 5000;
+    const recovery = createDesktopRecovery(9335,{local,now:()=>clock,
+      spawnImpl: (_,args) => { launches.push(args); return {on(){},unref(){}}; }});
+    await recovery.observe(now,0);
+    await recovery.observe(null,1);
+    await recovery.observe(now,1);
+    await recovery.observe(now+4000,0);
+    assert.equal(launches.length,0,"no recovery on cold start, a live socket or brief disconnect");
+    await recovery.observe(now,0);
+    clock += 10000;
+    await recovery.observe(now,0);
+    await recovery.observe(null,1);
+    await recovery.observe(now+3000,0);
+    assert.equal(launches.length,1,"a single handoff must never trigger a restart loop");
+    assert.equal(launches[0].at(-3), String(now));
+    const recoveryLog = path.join(state, "desktop-recovery.log");
+    let tries = 0;
+    const retry = createDesktopRecovery(9335, {local, now:()=>clock, spawnImpl:()=>{
+      const child = new EventEmitter();
+      child.unref = () => {};
+      if (++tries === 1) queueMicrotask(()=>child.emit("error", Object.assign(new Error(),{code:"ENOENT"})));
+      else child.pid = 123;
+      return child;
+    }});
+    await retry.observe(null,1);
+    await retry.observe(now,0);
+    await retry.observe(now,0);
+    clock = now + 31000;
+    await retry.observe(now,0);
+    assert.equal(tries,2,"retry a failed worker spawn, never duplicate a successful one");
+    assert.match(await fs.readFile(recoveryLog,"utf8"), /worker-error .*code=ENOENT/);
+    await fs.writeFile(desktopLog, "normal quit");
+    const quit = createDesktopRecovery(9335, {local, now:()=>clock, spawnImpl:()=>{ tries++; }});
+    await quit.observe(null,1);
+    for(let i=0;i<5;i++) await quit.observe(now,0);
+    assert.equal(tries,2,"a normal exit must not start recovery");
+    assert.match(await fs.readFile(recoveryLog,"utf8"), /no-matching-handoff/);
+    if (process.platform === "win32") {
+      // Use the real hidden PowerShell worker against isolated state. An explicit
+      // custom path disqualifies recovery before any desktop or package lookup.
+      await fs.writeFile(desktopLog, idleEvent);
+      let workerChild;
+      const worker = createDesktopRecovery(9335, {local, now:()=>clock, spawnImpl:(exe,args,options)=>{
+        workerChild = spawn(exe,args,{...options, timeout:15000,
+          env:{...process.env,LOCALAPPDATA:local,CODEX_USAGE_DESKTOP_PATH:"test-disabled"}});
+        return workerChild;
+      }});
+      await worker.observe(null,1);
+      await worker.observe(now,0);
+      assert.ok(workerChild);
+      workerChild.ref();
+      if (workerChild.exitCode === null) await once(workerChild,"exit");
+      assert.equal(workerChild.exitCode,0);
+      const result = await fs.readFile(recoveryLog,"utf8");
+      assert.match(result,/worker-started[\s\S]*superseded/,"exit code alone cannot prove the worker ran");
+    }
+    assert.equal(await desktopIdle(local,now),false,"unknown activity is not idle");
+    const sqlite = await import("node:sqlite").catch(()=>null);
+    if (sqlite) {
+      const history = new sqlite.DatabaseSync(path.join(local,"thread_history_1.sqlite"));
+      const queue = new sqlite.DatabaseSync(path.join(local,"queue_1.sqlite"));
+      try {
+        history.exec("CREATE TABLE thread_turns (started_at INTEGER,status TEXT); INSERT INTO thread_turns VALUES(1,'inProgress'),(2,'completed')");
+        queue.exec("CREATE TABLE queued_items (id INTEGER)");
+        assert.equal(await desktopIdle(local,now),true);
+        queue.exec("INSERT INTO queued_items VALUES (1)");
+        assert.equal(await desktopIdle(local,now),false);
+        queue.exec("DELETE FROM queued_items");
+        history.prepare("INSERT INTO thread_turns VALUES (?, 'inProgress')").run(Math.floor(now/1000)-10);
+        assert.equal(await desktopIdle(local,now),false);
+        history.prepare("UPDATE thread_turns SET status='completed',started_at=?").run(Math.floor(now/1000)+3);
+        assert.equal(await desktopIdle(local,now),false,"user activity after launch blocks restart");
+      } finally { history.close(); queue.close(); }
+    }
+  } finally { await fs.rm(local,{recursive:true,force:true}); }
+}
 const document = { getElementById: () => ({ shadowRoot: {} }) };
 const window = { __CODEX_USAGE_MONITOR_STATE__: { usage: { currentThreadId: "preserve-me" } } };
 const context = vm.createContext({ window, document });
@@ -24,6 +133,97 @@ const loss = nextEndpointLoss(null, false, now);
 assert.equal(nextEndpointLoss(loss.missingSince, false, now + 179999).shouldExit, false);
 assert.equal(nextEndpointLoss(loss.missingSince, false, now + 180000).shouldExit, true, "closed desktop eventually releases daemon");
 assert.deepEqual(nextEndpointLoss(loss.missingSince, true, now + 150000), { missingSince: null, shouldExit: false });
+
+{
+  const threadId = "01a0f260-c8d0-7890-8c72-81e0efc8ace9";
+  const marker = { getAttribute: () => threadId, getBoundingClientRect: () => assert.fail("single marker needs no layout") };
+  document.querySelectorAll = () => [marker];
+  const state = {};
+  let requests = 0;
+  await syncWindowThread({ evaluate(expression) { requests++; return evaluate(expression); } }, state, backendHeartbeatExpression(789, now));
+  assert.equal(requests, 1, "one renderer request per poll");
+  assert.equal(state.threadId, threadId);
+  assert.equal(evaluate(backendVerificationExpression(789, now)).backendRunning, true);
+  delete document.querySelectorAll;
+
+  const inFlight = new Set();
+  const calls = [];
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const tick = () => pollMonitorWindows([{ id: "slow" }, { id: "fast" }], inFlight, async ({ id }) => {
+    calls.push(id);
+    if (id === "slow") await blocked;
+  });
+  tick();
+  await new Promise(setImmediate);
+  tick();
+  assert.deepEqual(calls, ["slow", "fast", "fast"], "only the slow window skips a poll");
+  release();
+  await new Promise(setImmediate);
+  assert.equal(inFlight.size, 0);
+  tick();
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.slice(3), ["slow", "fast"]);
+}
+
+{
+  const makeRenderer = () => ({ updateUsage(value) { this.usage = value; return true; } });
+  const page = { __CODEX_USAGE_MONITOR_STATE__: makeRenderer() };
+  const requests = [];
+  const session = { evaluate(source) {
+    requests.push(source);
+    return vm.runInNewContext(source, { window: page });
+  } };
+  const history = { updatedAt: 1, tokenBuckets: [{ totalTokens: 17 }], quotaSamples: Array(500).fill(98) };
+  const usage = { usageHistory: history, currentThreadId: "first" };
+  assert.equal(await sendUsage(session, usage), true);
+  const initial = page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory;
+  await sendUsage(session, { ...usage, currentThreadId: "second" });
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.currentThreadId, "second");
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory, initial);
+  assert.ok(!requests.at(-1).includes("quotaSamples"), "unchanged chart data stays in the renderer");
+  await sendUsage(session, { ...usage, usageHistory: { ...history, tokenBuckets: [{ totalTokens: 42 }] } });
+  const partial = page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory;
+  assert.equal(partial.tokenBuckets[0].totalTokens, 42);
+  assert.equal(partial.quotaSamples, initial.quotaSamples);
+  assert.ok(!requests.at(-1).includes(JSON.stringify(history.quotaSamples)), "token updates omit the unchanged quota series");
+  const changed = { ...usage, usageHistory: { ...history, error: "save failed" } };
+  await sendUsage(session, changed);
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory.error, "save failed", "same timestamp can carry a new snapshot");
+  page.__CODEX_USAGE_MONITOR_STATE__ = makeRenderer();
+  await sendUsage(session, changed);
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory.tokenBuckets[0].totalTokens, 17, "reload restores the full history");
+  // Polling, thread changes and quota updates can arrive together while the
+  // renderer has lost its chart cache. Only the latest thread may win.
+  page.__CODEX_USAGE_MONITOR_STATE__ = makeRenderer();
+  await Promise.all(["A", "B", "C"].map(currentThreadId => sendUsage(session, { ...changed, currentThreadId })));
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.currentThreadId, "C", "cache recovery must not lose a later thread");
+  const nextHistory = { ...history, updatedAt: 2, quotaSamples: [...history.quotaSamples, 97] };
+  requests.length = 0;
+  await Promise.all(Array.from({ length: 10 }, (_, i) =>
+    sendUsage(session, { usageHistory: nextHistory, currentTaskTokens: i })));
+  assert.equal(requests.filter(source => source.includes("quotaSamples")).length, 1, "one full transfer per new snapshot");
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory.quotaSamples.at(-1), 97);
+  assert.equal(requests.length, 2, "only send the initial and newest updates during a burst");
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.currentTaskTokens, 9);
+  const other = { evaluate: session.evaluate };
+  await sendUsage(other, changed);
+  assert.ok(requests.at(-1).includes("quotaSamples"), "each new connection receives its own copy");
+  const broken = { evaluate() { throw new Error("lost acknowledgement"); } };
+  await assert.rejects(sendUsage(broken, changed), /lost acknowledgement/);
+  broken.evaluate = session.evaluate;
+  await sendUsage(broken, changed);
+  assert.ok(requests.at(-1).includes("quotaSamples"), "retry a failed full transfer");
+  broken.evaluate = async () => { throw new Error("renderer reloading"); };
+  const failed = sendUsage(broken, changed);
+  broken.evaluate = session.evaluate;
+  const recovered = sendUsage(broken, { ...changed, currentThreadId: "recovered" });
+  await assert.rejects(failed, /renderer reloading/);
+  assert.equal(await recovered, true, "a previous failure must not strand the next update");
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.currentThreadId, "recovered");
+  await sendUsage(session, { usageHistory: null });
+  assert.equal(page.__CODEX_USAGE_MONITOR_STATE__.usage.usageHistory, null);
+}
 
 // Exercise the actual CLI verification route with an isolated CDP transport.
 // Any injected code, settings writes or runtime bindings would fail these checks.
@@ -62,6 +262,29 @@ try {
   assert.equal(process.exitCode, 1);
   assert.equal(JSON.stringify(window.__CODEX_USAGE_MONITOR_STATE__), previousUsage);
 
+  // A pop-out can disappear between /json/list and Runtime.enable. That
+  // window must not invalidate a matching heartbeat on a different page.
+  process.exitCode = originalExitCode;
+  const [main] = await (await fetch()).json();
+  const gone = { ...main, id: "gone", webSocketDebuggerUrl: main.webSocketDebuggerUrl.replace("/main", "/gone") };
+  globalThis.fetch = async () => ({ ok: true, json: async () => [gone, main] });
+  const sockets = [];
+  globalThis.WebSocket = class extends FakeSocket {
+    constructor(url) { super(); this.url = url; sockets.push(this); }
+    send(text) {
+      if (this.url === gone.webSocketDebuggerUrl) throw new Error("window gone");
+      super.send(text);
+    }
+  };
+  await runOnce({ mode: "verify", port: 9335, timeoutMs: 1000, expectedPid: 456 });
+  assert.equal(results.at(-1).verified, true);
+  assert.equal(results.at(-1).targets[0].verified.backendRunning, false);
+  assert.equal(results.at(-1).targets[1].verified.backendRunning, true);
+  assert.equal(process.exitCode, originalExitCode);
+  assert.equal(sockets.length, 2);
+  assert.ok(sockets.every((socket) => socket.readyState === FakeSocket.CLOSED), "failed opens also release their sockets");
+  globalThis.WebSocket = FakeSocket;
+
   const session = new CdpSession({ webSocketDebuggerUrl: "ws://127.0.0.1:9335/devtools/page/main" }, 1000);
   await session.open();
   session.ws.send = () => {}; // The renderer disappears with commands in flight.
@@ -84,14 +307,11 @@ try {
 // A hidden PowerShell failure must reach the UI and release the retry latch.
 {
   const replies = [], children = [];
-  let prepared = 0;
   const session = { evaluate: async (expression) => vm.runInNewContext(expression, { window: {
     __CODEX_USAGE_MONITOR_STATE__: { monitorControlResult: (requestId, result) => { replies.push({ requestId, result }); return true; } },
   } }) };
   const stop = createMonitorStopController({
-    prepare: async () => { prepared++; },
     launch: (_file, args, options) => {
-      assert.equal(prepared, children.length + 1, "disable relaunch before spawning the shutdown helper");
       assert.ok(args.includes("-ReportProgress"));
       assert.equal(options.windowsHide, true);
       assert.equal(options.detached, false);
@@ -123,16 +343,8 @@ try {
 // Check the Windows PowerShell launch/stdio boundary as well as the controller.
 // This helper emits only a protocol marker and an error; it never calls Codex.
 if (process.platform === "win32") {
-  const fs = await import("node:fs/promises");
-  const path = await import("node:path");
-  const os = await import("node:os");
   const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "codex-shutdown-protocol-"));
-  const originalLocalAppData = process.env.LOCALAPPDATA;
   try {
-    process.env.LOCALAPPDATA = scratch;
-    const controlPath = path.join(scratch, "CodexUsageMonitor", "runtime-control.json");
-    await fs.mkdir(path.dirname(controlPath));
-    await fs.writeFile(controlPath, JSON.stringify({ enabled: true }), "utf8");
     const script = path.join(scratch, "shutdown-probe.ps1");
     await fs.writeFile(script, '\ufeff[Console]::Out.WriteLine(\'{"event":"shutdown-started"}\')\nthrow "shutdown-protocol-probe"\n', "utf8");
     let receive;
@@ -144,10 +356,7 @@ if (process.platform === "win32") {
     const result = await response;
     assert.equal(result.ok, false);
     assert.match(result.message, /shutdown-protocol-probe/);
-    assert.equal(JSON.parse(await fs.readFile(controlPath, "utf8")).enabled, false, "disable state must persist even when the actual PowerShell helper fails");
   } finally {
-    if (originalLocalAppData === undefined) delete process.env.LOCALAPPDATA;
-    else process.env.LOCALAPPDATA = originalLocalAppData;
     await fs.rm(scratch, { recursive: true, force: true });
   }
 }

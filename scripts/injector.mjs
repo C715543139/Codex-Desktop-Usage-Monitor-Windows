@@ -5,8 +5,9 @@ import { fileURLToPath } from "node:url";
 import { CombinedUsageClient } from "./usage-client.mjs";
 import { createUiSettingsStore, MAX_UI_SETTINGS_BYTES, mergeUiSettingsEdit } from "./ui-settings.mjs";
 import { createAutoUpdater } from "./auto-updater.mjs";
+import { createDesktopRecovery } from "./desktop-recovery.mjs";
 import { AutoResumeController, createAutoResumeStateStore } from "./auto-resume.mjs";
-import { sendContinueThroughDesktop, sendContinueThroughQueue } from "./desktop-request.mjs";
+import { createDesktopResumeSender, resolveDesktopQueueCli } from "./desktop-request.mjs";
 import { isMainCodexRendererTarget, syncWindowThread } from "./current-thread.mjs";
 import { applySideChat, removeSideChatExpression } from "./side-chat.mjs";
 
@@ -291,8 +292,63 @@ async function readConfigurationSummary() {
   return summary;
 }
 
-function updateExpression(value) {
-  return `(() => { const state = window[${JSON.stringify(STATE_KEY)}]; return typeof state?.updateUsage === "function" ? state.updateUsage(${JSON.stringify(value)}) : false; })()`;
+// Each window has one transfer in flight. While waiting for its acknowledgement
+// a newer snapshot supersedes earlier ones, including their reinjection fallback.
+export async function sendUsage(session, value) {
+  const request = Symbol();
+  session.latestUsageRequest = request;
+  if (session.sendingUsage) {
+    await session.sendingUsage.catch(() => {});
+    if (session.latestUsageRequest !== request) return true;
+  }
+  session.sendingUsage = transmitUsage(session, value, request);
+  try {
+    const updated = await session.sendingUsage;
+    return session.latestUsageRequest !== request || updated;
+  } finally {
+    session.sendingUsage = null;
+  }
+}
+
+// UsageHistory.snapshot() returns the same immutable object until a chart
+// changes. Only reuse it after this renderer acknowledged a full transfer.
+let historySequence = 0;
+async function transmitUsage(session, value, request) {
+  const history = value.usageHistory;
+  const cache = session.historyCache;
+  // Token changes are much more frequent than quota samples. Reuse the
+  // immutable quota series separately, only in the renderer that acknowledged it.
+  if (history && cache && Array.isArray(history.quotaSamples)
+      && cache.snapshot.quotaSamples === history.quotaSamples) {
+    const { usageHistory, ...delta } = value;
+    const same = cache.snapshot === history;
+    const { quotaSamples, ...rest } = history;
+    const nextKey = same ? cache.key : `${process.pid}:${++historySequence}`;
+    const result = await session.evaluate(`(() => {
+      const state = window[${JSON.stringify(STATE_KEY)}];
+      if (state?.historyKey !== ${JSON.stringify(cache.key)} || !state.usage?.usageHistory) return null;
+      const previous = state.usage.usageHistory;
+      const updated = state.updateUsage({ ...${JSON.stringify(delta)}, usageHistory: ${same
+        ? "previous" : `{ ...${JSON.stringify(rest)}, quotaSamples: previous.quotaSamples }`} });
+      if (updated) state.historyKey = ${JSON.stringify(nextKey)};
+      return updated;
+    })()`);
+    if (result) session.historyCache = { key: nextKey, snapshot: history };
+    if (result !== null) return result;
+    // A reload lost the renderer cache. Never replay an old update over a newer one.
+    if (session.latestUsageRequest !== request) return true;
+  }
+  const key = `${process.pid}:${++historySequence}`;
+  session.historyCache = null;
+  const updated = await session.evaluate(`(() => {
+    const state = window[${JSON.stringify(STATE_KEY)}];
+    if (typeof state?.updateUsage !== "function") return false;
+    const result = state.updateUsage(${JSON.stringify(value)});
+    if (result) state.historyKey = ${JSON.stringify(key)};
+    return result;
+  })()`);
+  if (updated && history) session.historyCache = { key, snapshot: history };
+  return updated;
 }
 
 function removeExpression() {
@@ -398,20 +454,7 @@ function runPanelConfiguration(request) {
   });
 }
 
-async function disableRuntimeForShutdown() {
-  if (!process.env.LOCALAPPDATA) throw new Error("本机状态目录不可用。");
-  const stateRoot = path.join(process.env.LOCALAPPDATA, "CodexUsageMonitor");
-  const controlPath = path.join(stateRoot, "runtime-control.json");
-  const temporary = `${controlPath}.${process.pid}.tmp`;
-  await fs.mkdir(stateRoot, { recursive: true });
-  try {
-    await fs.writeFile(temporary, JSON.stringify({ schemaVersion: 1, enabled: false, reason: "ui", updatedAt: new Date().toISOString() }), "utf8");
-    await fs.rename(temporary, controlPath);
-  } finally { await fs.unlink(temporary).catch(() => {}); }
-}
-
 export function createMonitorStopController({
-  prepare = disableRuntimeForShutdown,
   launch = spawn,
   powerShell = process.env.CODEX_USAGE_POWERSHELL_PATH || "pwsh.exe",
   script = path.join(root, "scripts", "restore-monitor.ps1"),
@@ -441,9 +484,7 @@ export function createMonitorStopController({
       }, milliseconds);
     };
     try {
-      // Disable relaunch before depending on an external shutdown process.
-      await prepare();
-      child = launch(powerShell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-Port", String(port), "-DisableRuntime", "-CloseCodex", "-ReportProgress", "-Reason", "ui"], {
+      child = launch(powerShell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, "-Port", String(port), "-CloseCodex", "-ReportProgress", "-Reason", "ui"], {
         detached: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
       });
       armTimeout(startupTimeoutMs);
@@ -524,7 +565,7 @@ async function applyMonitor(session, usage, settingsStore) {
   if (settingsStore) await session.evaluate(settingsSeedExpression(settingsStore.current));
   await session.evaluate(configurationSeedExpression(await readConfigurationSummary()));
   const result = await session.evaluate(await readUsagePayload());
-  if (usage) await session.evaluate(updateExpression(usage));
+  if (usage) await sendUsage(session, usage);
   if (settingsStore && !settingsStore.current) {
     const rendererSettings = await session.evaluate(readSettingsExpression());
     if (rendererSettings && !settingsStore.current) await settingsStore.save(rendererSettings);
@@ -533,7 +574,7 @@ async function applyMonitor(session, usage, settingsStore) {
 }
 
 async function updateMonitor(session, usage, settingsStore) {
-  const updated = await session.evaluate(updateExpression(usage));
+  const updated = await sendUsage(session, usage);
   return updated ? updated : applyMonitor(session, usage, settingsStore);
 }
 
@@ -557,36 +598,45 @@ async function closeSessions(sessions) {
 }
 
 export async function runOnce(options) {
+  const deadline = Date.now() + options.timeoutMs;
   const targets = await waitForTargets(options.port, options.timeoutMs);
   const settingsStore = ["remove", "verify"].includes(options.mode) ? null : await createUiSettingsStore();
-  const results = [];
-  for (const target of targets) {
-    if (!isMonitorTarget(target)) {
-      results.push({ targetId: target.id, auxiliary: true, skipped: true });
-      continue;
-    }
-    const session = new CdpSession(target, Math.min(options.timeoutMs, 10000));
-    await session.open();
+  const inspectTarget = async (target) => {
+    if (!isMonitorTarget(target)) return { targetId: target.id, auxiliary: true, skipped: true };
+    const verifying = options.mode === "verify";
+    const timeoutMs = verifying ? Math.max(1, deadline - Date.now()) : options.timeoutMs;
+    let session;
+    let timer;
     try {
-      if (options.mode === "verify") {
+      session = new CdpSession(target, Math.min(timeoutMs, 10000));
+      // The launcher gives the whole probe one deadline, not one per CDP command.
+      if (verifying) timer = setTimeout(() => session.close().catch(() => {}), timeoutMs);
+      await session.open();
+      if (verifying) {
         // Never inject or overwrite settings/data in a health probe. A leftover
         // panel is not proof that the newly launched background process is alive.
-        results.push({ targetId: target.id, verified: await session.evaluate(backendVerificationExpression(options.expectedPid)) });
-        continue;
+        return { targetId: target.id, verified: await session.evaluate(backendVerificationExpression(options.expectedPid)) };
       }
-      if (options.mode === "remove") {
-        results.push({ targetId: target.id, removed: await removeFromSession(session) });
-        continue;
-      }
+      if (options.mode === "remove") return { targetId: target.id, removed: await removeFromSession(session) };
       await registerSettingsBinding(session, settingsStore, null, options.port);
       await registerMonitorControlBinding(session, options.port);
       const applied = await applyMonitor(session, null, settingsStore);
       if (options.screenshot) await capture(session, options.screenshot);
       const verified = await verifySession(session);
-      results.push({ targetId: target.id, title: target.title, applied, verified });
+      return { targetId: target.id, title: target.title, applied, verified };
+    } catch (error) {
+      if (!verifying) throw error;
+      return { targetId: target.id, verified: { backendRunning: false }, error: error.message || "CDP probe failed" };
     } finally {
-      await session.close();
+      clearTimeout(timer);
+      await session?.close();
     }
+  };
+  const results = [];
+  if (options.mode === "verify") {
+    results.push(...await Promise.all(targets.map(inspectTarget)));
+  } else {
+    for (const target of targets) results.push(await inspectTarget(target));
   }
   const monitorResults = results.filter((item) => !item.auxiliary);
   const verified = options.mode === "verify"
@@ -605,11 +655,25 @@ export function usageForWindow(usageClient, baseUsage, threadId, autoResumeContr
   };
 }
 
+// A slow renderer must not block the next tick for its peers or accumulate
+// additional CDP requests for itself while its previous poll is outstanding.
+export function pollMonitorWindows(targets, inFlight, poll) {
+  for (const target of targets) {
+    if (inFlight.has(target.id)) continue;
+    inFlight.add(target.id);
+    poll(target).catch((error) => console.error(`[usage-monitor] target poll failed: ${error.message}`))
+      .finally(() => inFlight.delete(target.id));
+  }
+}
+
 async function runWatch(options) {
   const sessions = new Map();
+  const inFlight = new Set();
+  let activeIds = new Set();
   const settingsStore = await createUiSettingsStore();
   const autoResumeStore = await createAutoResumeStateStore();
   const autoUpdater = createAutoUpdater({ root, port: options.port, settingsStore });
+  const recovery = createDesktopRecovery(options.port);
   let usageClient = null;
   let latestBaseUsage = null;
   let stopping = false;
@@ -627,7 +691,7 @@ async function runWatch(options) {
       lastPendingPromotionAt = Date.now();
       const child = spawn(process.env.CODEX_USAGE_POWERSHELL_PATH || "pwsh.exe",
         ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path.join(root, "scripts", "start-monitor.ps1"), "-Port", String(options.port)],
-        { detached: true, windowsHide: true, stdio: "ignore" });
+        { windowsHide: true, stdio: "ignore" });
       child.on("error", () => {});
       child.unref();
     } catch {}
@@ -641,25 +705,7 @@ async function runWatch(options) {
   const autoResumeController = new AutoResumeController({
     store: autoResumeStore,
     onStatusChange: publishUsage,
-    sendContinue: async (pending, canSubmit) => {
-      const command = process.env.CODEX_USAGE_DESKTOP_QUEUE_CLI;
-      if (command && pending.turnId) {
-        const result = await sendContinueThroughQueue(command, pending, canSubmit);
-        if (result.reason !== "desktop-request-client-unavailable") return result;
-      }
-      for (const entry of sessions.values()) {
-        if (!canSubmit()) return { ok: false, reason: "not-authorized" };
-        if (entry.session.closed) continue;
-        const result = await sendContinueThroughDesktop(entry.session, {
-          threadId: pending.threadId,
-          eventId: pending.eventId,
-          message: pending.message,
-        }, canSubmit);
-        if (result?.ok) return result;
-        if (result?.reason !== "desktop-request-client-unavailable") return result;
-      }
-      return { ok: false, reason: "desktop-request-client-unavailable" };
-    },
+    sendContinue: createDesktopResumeSender({ sessions, resolveQueueCli: () => resolveDesktopQueueCli(options.port) }),
   });
   usageClient = new CombinedUsageClient({
     refreshMs: settingsStore.current?.refreshEvery30Seconds ? 30000 : 60000,
@@ -675,22 +721,27 @@ async function runWatch(options) {
     if (!stopping) usageClient.setVisibleThreadIds([...sessions.values()].map((entry) => entry.threadId));
   };
   const syncEntryThread = async (entry) => {
-    const selection = await syncWindowThread(entry.session, entry);
+    const selection = await syncWindowThread(entry.session, entry, backendHeartbeatExpression(process.pid));
     if (sessions.get(entry.target.id) !== entry) return;
+    await promotePendingStartup();
     if (selection.changed) {
       updateVisibleThreads();
       if (latestBaseUsage) await updateMonitor(entry.session, usageForEntry(entry), settingsStore);
     }
   };
 
-  const attach = async (target) => {
-    if (!isMonitorTarget(target)) return;
+  const pollTarget = async (target) => {
     const previous = sessions.get(target.id);
-    if (previous && !previous.session.closed) return;
+    if (previous && !previous.session.closed) {
+      // A navigation can briefly invalidate the execution context.
+      await syncEntryThread(previous).catch(() => {});
+      return;
+    }
     if (previous) sessions.delete(target.id);
     const session = new CdpSession(target, 10000);
     try {
       await session.open();
+      if (stopping || !activeIds.has(target.id)) return session.close();
       const entry = { session, target, threadId: null };
       sessions.set(target.id, entry);
       session.ws.addEventListener("close", () => {
@@ -757,28 +808,21 @@ async function runWatch(options) {
       const monitorTargets = targets.filter(isMonitorTarget);
       const endpointLoss = nextEndpointLoss(targetsMissingSince, reachable, Date.now());
       targetsMissingSince = endpointLoss.missingSince;
+      recovery.observe(targetsMissingSince, sessions.size);
       if (endpointLoss.shouldExit) {
         console.log(`[usage-monitor] Codex endpoint unreachable for ${TARGET_ABSENCE_EXIT_MS} ms; exiting`);
         break;
       }
-      const activeIds = new Set(monitorTargets.map((target) => target.id));
+      // A failed /json/list request alone doesn't mean existing sockets died.
+      if (reachable) activeIds = new Set(monitorTargets.map((target) => target.id));
       for (const [id, entry] of sessions) {
         if (!activeIds.has(id)) {
-          await entry.session.close().catch(() => {});
           sessions.delete(id);
+          entry.session.close().catch(() => {});
           updateVisibleThreads();
         }
       }
-      for (const target of monitorTargets) {
-        try { await attach(target); } catch (error) { console.error(`[usage-monitor] target attach failed: ${error.message}`); }
-      }
-      for (const entry of sessions.values()) {
-        try {
-          await entry.session.evaluate(backendHeartbeatExpression(process.pid));
-          await promotePendingStartup();
-          await syncEntryThread(entry);
-        } catch {}
-      }
+      if (!stopping) pollMonitorWindows(reachable ? monitorTargets : [...sessions.values()].map((entry) => entry.target), inFlight, pollTarget);
       await new Promise((resolve) => setTimeout(resolve, 1000));
     }
   } finally {

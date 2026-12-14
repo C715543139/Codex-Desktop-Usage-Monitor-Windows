@@ -26,25 +26,13 @@
 
 ## 2. Codex 启动但没有监视栏
 
-启动诊断会忽略带 `--type` 标记的辅助进程，并区分有窗口、启动中、后台运行和疑似挂起残留。无窗口、启动超过 180 秒且存在挂起线程时，诊断会列出疑似残留的 PID。具体原因记录在 `launcher-error.log`，协调器交接超时也会列出当前主进程的 PID 与状态。
+如果没有打开窗口却提示无法补加监视端口，可能仍有 Codex 后台进程。启动器会忽略 `--type` 标记的辅助进程，并区分有窗口、启动中、后台运行和疑似挂起残留。无窗口、启动超过 180 秒且存在挂起线程时，会提示疑似残留并列出 PID；这不是自动终止进程的依据。先正常退出 Codex，仍有残留时核对任务管理器中的 PID 后再处理。具体原因也会保存到 `launcher-error.log`，脚本不会自动结束 Codex。
 
-确认监控进程尚未在用量设置中退出。监控启用时，登录协调器会检测原生 Codex 主进程并自动关闭、以 CDP 模式重新启动。协调器的阶段和错误写入 `%LOCALAPPDATA%\CodexUsageMonitor\runtime-supervisor.json` 与 `runtime-supervisor.log`。
+必须从桌面的 `Codex Usage Monitor` 快捷方式启动。原生 Codex 图标不会开放 CDP 端口。
 
-3.4.6 起每个原生实例只交接一次。带 CDP 的实例在退出或页面暂不可用时不会重启；`cdp-unavailable` 表示保留进程等待连接，`waiting-for-codex` 表示等待下次手动启动。若原生进程自行退出或窗口已经关闭，交接会取消。快捷方式与协调器同时启动时复用同一个桌面实例。
+刚退出 Codex 就点快捷方式时，如果旧进程仍在关闭、端口已经断开，启动器会给旧进程最多 8 秒退出。进程退出后会在同一次点击中继续启动，端口恢复时直接复用。仍有进程且端口不可用时，启动器会提示检查进程，不会强制结束它。
 
-升级后仍无插件时，核对 `runtime-supervisor.json` 的 `supervisorPath` 和 `state.json` 的 `injectorPath` 是否指向新版本。3.4.4 起安装器会切换仍在运行的旧协调器；`monitoring` 表示已验证后台心跳，`waiting-ui` 表示尚未连接页面，`monitor-failed` 表示启动失败。超过 180 秒没有有效心跳的后台会被重新启动。
-
-删除旧版本目录不会自动结束它的后台。新版会识别标准安装目录下仍在运行的旧注入进程，在当前后台心跳验证成功后清退这些残留。
-
-### 旁支保存不可用
-
-旁支保存提示缺少 `app-initial-` 接口模块时，升级到 3.4.7。当前客户端改为 Rspack 数字分块，旧版命名模块查找已移除。原生持久旁支现在通过原生分叉接口保存为普通聊天；可用 `injector.mjs --verify --port <实际端口>` 查看 `sideChat` 和 `sideChatAdapter`，包括实际按钮是否就绪。
-
-### 点击退出后仍未关闭
-
-3.4.5 起退出服务启动失败或执行出错会回传到设置页，并恢复重试按钮。退出过程先禁用自动启动、停止协调器、关闭 Codex，最后结束注入后台。`%LOCALAPPDATA%\CodexUsageMonitor\shutdown.log` 记录退出阶段和错误；页面没有收到服务结果时会超时并允许重试。
-
-启动器最多等待 180 秒让 CDP 就绪。后台进程已运行、页面仍在加载时会保留后台继续重试，不会因面板尚未出现就停止。读取实际动态端口：
+新进程的 180 秒启动期限从进程创建时算起。后台进程已运行、页面仍在加载时会保留后台继续重试，不会因面板尚未出现就停止。读取实际动态端口：
 
 ```powershell
 $state = Get-Content -Raw -LiteralPath "$env:LOCALAPPDATA\CodexUsageMonitor\state.json" | ConvertFrom-Json
@@ -63,7 +51,23 @@ Invoke-RestMethod "http://127.0.0.1:$($state.port)/json/list"
 
 如果监视栏显示“监视器已断连”，展开面板会保留旧数据并标注连接中断。已有 CDP 端口时，双击桌面专用快捷方式即可重新连接，无需关闭 Codex；仅有残留面板不能证明后台还在运行。后台真正退出时，启动诊断会记录进程和退出信息，不再被空日志的空值错误覆盖。
 
+### 旁支保存不可用
+
+从监视器快捷方式启动后，等待旁支接口连接。可用 `injector.mjs --verify --port <实际端口>` 查看 `sideChat` 和 `sideChatAdapter` 的就绪状态。
+
+### 点击退出后仍未关闭
+
+退出服务会先关闭 Codex，再结束监视器后台。设置页显示错误后可以重试，退出阶段和错误记录在 `%LOCALAPPDATA%\CodexUsageMonitor\shutdown.log`。
+
 ## 3. Codex 更新后监视栏消失或位置异常
+
+从监视器快捷方式启动后，Codex 内的「更新并重启」和空闲时自动更新均可触发恢复。原端口恢复后，监视器可以直接重新连接。额外的恢复流程仅适用于 Windows 打包版，要求旧进程退出前留下本次更新的交接记录，且系统已注册同一应用的更高版本。监视器最多等待到交接后的第 150 秒，不会因普通退出而重新打开 Codex。
+
+若新版还没启动，监视器会尝试带端口启动它。若新版已启动且端口改变，监视器会重新定位端口。若新版没有打开端口，监视器只会对刚启动且身份明确的单个主进程请求一次正常关窗，并在确认退出后重新打开。额外重开前有 8 秒可取消提示。任务库显示近期任务仍在运行、更新后已有新任务、队列中有消息或状态无法确认时，监视器会跳过这次重开。它不会强制结束 Codex。
+
+可在 `%LOCALAPPDATA%\CodexUsageMonitor\desktop-recovery.log` 查看恢复结果。日志使用 UTC 时间。`no-matching-handoff` 表示未找到匹配的更新记录，普通退出时也可能出现。`worker-requested` 表示已请求恢复，`worker-started` 表示恢复脚本已执行。`package-retry` 和 `connect-retry` 表示正在重试版本检查或端口连接。
+
+`launched` 和 `reconnected` 表示已启动或已尝试重连，请结合 `state.json` 的 `startupPhase` 确认连接。`busy-or-unknown`、`cancelled`、`quit-timeout` 分别表示任务忙或无法确认、用户取消、正常关窗后未退出。若恢复跳过且监视栏未显示，等任务结束后正常退出 Codex，再使用监视器快捷方式。
 
 Codex 更新可能改变 Composer DOM。先检查：
 
@@ -89,7 +93,7 @@ pwsh -NoProfile -File .\scripts\start-monitor.ps1 -Port <实际端口> -Replace
 - Microsoft Store 更新后运行时副本需要刷新。
 - 网络或本机代理临时异常。
 
-监视器会优先使用用户安装的兼容 CLI；用户设置的 `CODEX_USAGE_CODEX_PATH` 具有最高优先级。Microsoft Store CLI 无法由 Node 直接从 WindowsApps 启动时，会复制到 `%LOCALAPPDATA%\CodexUsageMonitor\runtime\codex-cli` 后运行。
+监视器优先使用用户设置的 `CODEX_USAGE_CODEX_PATH`，其次查找本机已有的独立 CLI。需要调用 WindowsApps 中的 CLI 时，监视器会先将它复制到 `%LOCALAPPDATA%\CodexUsageMonitor\runtime\codex-cli`。创建新副本时会尝试使用 Windows 的 XPRESS8K 压缩，不支持压缩时仍可使用普通副本。首次复制需要容纳完整文件的临时空间。可在文件属性里查看实际占用空间。不会压缩原始程序或改动现有镜像。
 
 ## 5. API Key 重启后失败
 
@@ -147,7 +151,13 @@ Windows 版 Codex Desktop `26.1106.6628.0` 支持按任务 ID 写入官方队列
 
 检查安全软件隔离记录后，重新运行 `install.ps1` 并验证桌面快捷方式。
 
-## 10. 完整测试
+## 10. 旧版本和日志保留
+
+监视器自动更新并验证新版本启动成功后，保留新版及升级前的版本。更早的版本只有在默认安装目录中、具备首次安装时记录的文件校验值、内容完整且未被改动时才会清理。未记录校验值的旧安装、含额外文件或链接的目录以及检测到仍在使用的版本会保留。
+
+成功启动新的监视器后台时，自动清理超过 7 天且已关闭的 `injector-*.log`，保留当前和上次启动关联的日志。此操作不会删除设置、用量历史或长期归档。
+
+## 11. 完整测试
 
 在源码目录运行：
 

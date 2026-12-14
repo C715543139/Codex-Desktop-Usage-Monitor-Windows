@@ -56,6 +56,7 @@ foreach ($file in $powerShellFiles) {
 
 $javascriptFiles = @(
   'assets\side-chat-adapter.js', 'assets\side-chat-save.js', 'scripts\side-chat.mjs', 'scripts\side-chat-store.mjs', 'tests\side-chat.mjs',
+  'scripts\desktop-recovery.mjs',
   'assets\usage-constants.js', 'assets\usage-i18n.js', 'assets\usage-placement.js',
   'assets\usage-inject.js', 'assets\usage-history.js', 'scripts\injector.mjs', 'scripts\current-thread.mjs', 'scripts\usage-client.mjs', 'scripts\usage\scheduling.mjs', 'scripts\usage\history.mjs', 'tests\usage-history.mjs', 'scripts\validate-provider.mjs',
   'scripts\ui-settings.mjs', 'scripts\auto-updater.mjs', 'scripts\auto-update-worker.mjs', 'scripts\auto-resume.mjs', 'scripts\desktop-request.mjs', 'tests\current-thread.mjs', 'tests\usage-client.mjs', 'tests\usage-monitor-lifecycle.mjs', 'tests\ui-settings.mjs', 'tests\auto-updater.mjs', 'tests\auto-update-worker.mjs', 'tests\auto-resume.mjs', 'tests\desktop-request.mjs', 'tests\auto-resume-integration.mjs'
@@ -71,6 +72,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Current task selection tests failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Backend heartbeat verification tests failed.' }
 & $pwsh -NoLogo -NoProfile -File (Join-Path $root 'tests\startup-wait.ps1')
 if ($LASTEXITCODE -ne 0) { throw 'Slow startup recovery tests failed.' }
+& $pwsh -NoLogo -NoProfile -File (Join-Path $root 'tests\desktop-recovery.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'Desktop update recovery tests failed.' }
 & $node (Join-Path $root 'tests\usage-client.mjs')
 if ($LASTEXITCODE -ne 0) { throw 'Usage client tests failed.' }
 & $node (Join-Path $root 'tests\usage-history.mjs')
@@ -192,8 +195,9 @@ if ($successProbe.TimedOut -or $successProbe.ExitCode -ne 0 -or $successProbe.St
 $runtimeFiles = @(
   'assets\usage-constants.js', 'assets\usage-i18n.js', 'assets\usage-placement.js',
   'assets\usage-inject.js', 'scripts\injector.mjs', 'scripts\current-thread.mjs', 'scripts\auto-updater.mjs', 'scripts\auto-update-worker.mjs', 'scripts\auto-resume.mjs', 'scripts\desktop-request.mjs', 'scripts\auto-update.ps1', 'scripts\usage-client.mjs', 'scripts\usage\scheduling.mjs', 'scripts\monitor-utils.ps1',
-  'scripts\start-monitor.ps1', 'scripts\launch-codex-monitor.ps1', 'scripts\launch-codex-monitor-hidden.vbs', 'scripts\launch-runtime-supervisor-hidden.vbs',
-  'scripts\install-monitor-launcher.ps1', 'scripts\install-runtime-supervisor.ps1', 'scripts\runtime-supervisor.ps1', 'scripts\restore-monitor.ps1', 'scripts\configure-api-provider.ps1', 'scripts\clear-api-provider.ps1',
+  'scripts\resolve-desktop-queue-cli.ps1', 'scripts\desktop-recovery.mjs', 'scripts\recover-desktop.ps1',
+  'scripts\start-monitor.ps1', 'scripts\launch-codex-monitor.ps1', 'scripts\launch-codex-monitor-hidden.vbs',
+  'scripts\install-monitor-launcher.ps1', 'scripts\restore-monitor.ps1', 'scripts\configure-api-provider.ps1', 'scripts\clear-api-provider.ps1',
   'scripts\configure-api-account.ps1', 'scripts\clear-api-account.ps1', 'scripts\configure-token-baseline.ps1', 'scripts\clear-token-baseline.ps1'
 )
 $runtimeSource = ($runtimeFiles | ForEach-Object { Get-Content -LiteralPath (Join-Path $root $_) -Raw -Encoding UTF8 }) -join "`n"
@@ -230,10 +234,7 @@ if ($runtimeSource -match 'window-not-focused' -or $runtimeSource -match 'blurHa
 if ($runtimeSource -notmatch 'LOCAL_TOKEN_IDLE_SCAN_MS\s*=\s*12000' -or $runtimeSource -notmatch 'localTokenNextScanDelay') { throw 'Adaptive local-token scan contract is missing.' }
 if ($runtimeSource -match '(?i)dream[ -]?skin|CODEX_DREAM|codex-dream') { throw 'Removed Dream Skin runtime compatibility is still present.' }
 if ($runtimeSource -notmatch 'runtimeVersion') { throw 'Runtime version state contract is missing.' }
-if ($runtimeSource -notmatch 'runtime-control\.json' -or $runtimeSource -notmatch '__codexUsageMonitorControl' -or $runtimeSource -notmatch 'stop-monitor' -or $runtimeSource -notmatch 'exitMonitorProcess') { throw 'Monitor lifecycle control contract is missing.' }
-if ($runtimeSource -notmatch 'Get-CodexUsageMainCodexProcesses' -or $runtimeSource -notmatch 'Start-CodexUsageRuntimeSupervisor' -or $runtimeSource -notmatch 'CloseMainWindow' -or $runtimeSource -notmatch 'restart-native-codex') { throw 'Runtime supervisor launch-enforcement contract is missing.' }
-if ($runtimeSource -notmatch 'Register-ScheduledTask' -or $runtimeSource -notmatch 'Codex Usage Monitor Runtime Supervisor') { throw 'Runtime supervisor logon task contract is missing.' }
-if ($runtimeSource -notmatch 'New-ScheduledTaskAction -Execute \$wscript' -or $runtimeSource -notmatch 'launch-runtime-supervisor-hidden\.vbs') { throw 'Runtime supervisor task must use the hidden WScript launcher.' }
+if ($runtimeSource -notmatch '__codexUsageMonitorControl' -or $runtimeSource -notmatch 'stop-monitor' -or $runtimeSource -notmatch 'exitMonitorProcess') { throw 'Monitor lifecycle control contract is missing.' }
 if ($runtimeSource -notmatch '--remote-debugging-address=127\.0\.0\.1') { throw 'Local CDP binding contract is missing.' }
 if ($runtimeSource -notmatch 'Codex Usage Monitor\.lnk') { throw 'English shortcut name contract is missing.' }
 if ($runtimeSource -notmatch 'launch-codex-monitor-hidden\.vbs') { throw 'Hidden launcher contract is missing.' }
@@ -339,6 +340,12 @@ if (-not $SkipPackageTest) {
     if ($secondMirror -eq $firstMirror) { throw 'Updated Store CLI should create a refreshed mirror path.' }
     if ((Get-Content -LiteralPath $secondMirror -Raw).Trim() -ne 'store-cli-v2-updated') { throw 'Updated Store CLI mirror content differs from the source.' }
     if (@(Get-ChildItem -LiteralPath $mirrorRoot -Filter 'codex-*.exe' -File).Count -ne 1) { throw 'Stale Store CLI mirrors were not cleaned up.' }
+    $customCli = Join-Path $mirrorRoot 'codex-custom.exe'
+    Set-Content -LiteralPath $customCli -Value 'user file'
+    [IO.File]::WriteAllBytes($fakeStoreCli, [byte[]]::new(1MB))
+    $largeMirror = Resolve-CodexUsageRunnableCliPath -CliPath $fakeStoreCli -MirrorRoot $mirrorRoot
+    if ((Get-FileHash -LiteralPath $largeMirror).Hash -ne (Get-FileHash -LiteralPath $fakeStoreCli).Hash) { throw 'CLI compression changed the executable.' }
+    if (-not (Test-Path -LiteralPath $customCli)) { throw 'An unrelated executable was removed.' }
 
     $installerSource = Get-Content -LiteralPath (Join-Path $root 'install.ps1') -Raw
     foreach ($pattern in @('Read-Host', "SetEnvironmentVariable\('CODEX_USAGE_DESKTOP_PATH'", "SetEnvironmentVariable\('CODEX_USAGE_CODEX_PATH'", 'NonInteractive')) {
@@ -360,7 +367,7 @@ if (-not $SkipPackageTest) {
     if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
     $archive = Get-ChildItem -LiteralPath $testRoot -Filter '*.zip' -File | Select-Object -First 1
     if (-not $archive) { throw 'Release archive was not created.' }
-    if ($archive.Length -gt 760KB) { throw "Release archive is unexpectedly large: $($archive.Length) bytes." }
+    if ($archive.Length -gt 800KB) { throw "Release archive is unexpectedly large: $($archive.Length) bytes." }
     $extract = Join-Path $testRoot 'extract'
     Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extract
     $packageRoot = Get-ChildItem -LiteralPath $extract -Directory | Select-Object -First 1

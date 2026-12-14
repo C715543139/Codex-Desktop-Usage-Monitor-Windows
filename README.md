@@ -1,56 +1,92 @@
 # Codex Usage Monitor for Windows
 
-当前本地版本 **v3.3.2**，已合入上游 **v3.3.1**，包含旁支保存与启动协调器。
+当前本地版本 **v3.3.9**，已合入上游 **v3.3.8**，保留旁支保存与设置页退出功能。
 
-[![Latest Release](https://img.shields.io/github/v/release/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows)](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
+[![最新正式版](https://img.shields.io/github/v/release/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows)](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
 [![Windows CI](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/actions/workflows/ci.yml/badge.svg)](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/actions/workflows/ci.yml)
 
-**在 Windows 版 Codex 的输入框旁，看本周还剩多少额度、这次对话用了多少 Token。** 平时只占一条，默认显示「7 天剩余」和「当前会话累计 Token」。点开就能看重置时间、上次回答的缓存命中率，以及最近 30 天采集到的用量。
+**在 Codex 输入框旁看剩余额度和 Token 用量。长任务因额度耗尽中断，还能在额度恢复后自动续跑。**
 
-本项目是非官方项目。订阅额度由 Codex 返回；社区重置预测单独展示，仅供参考。
+![Codex 输入框旁的监视条，显示会话 Token、5 小时和 7 天剩余额度以及输出速度](docs/images/monitor-collapsed.png)
 
-![Codex 输入区旁展开的监视面板，包含本会话、官方订阅和社区重置预测](docs/images/monitor-expanded.png)
+查看官方订阅和本机用量 **无需 API Key**。本项目是非官方项目。
 
-*上图为本机实拍，数值和勾选项取决于当时的账户与设置。*
+[让 Codex 帮我安装](#1-三步开始使用) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest) · [更新日志](CHANGELOG.md)
 
-## 值得常驻的几个理由
+## 点开监视条，查看用量和速度
 
-| 你想知道什么 | 在哪里看 |
+![v3.3.8 展开面板，包含本会话、官方订阅、社区重置预测和近 7 天小时活跃度热图](docs/images/monitor-expanded.png)
+
+*以上为 v3.3.8 界面，使用演示数据。勾选的指标会显示在输入框旁，面板底部可切换四张用量图表。*
+
+| 常见问题 | 面板里能看到什么 |
 | --- | --- |
-| **额度能用到什么时候？** | 「官方订阅」把剩余百分比和对应窗口的重置时间放在一起。额度取自官方读数，不用 Token 数反推。 |
-| **刚才那一轮用了多少？** | 「本会话」分别显示上次回答消耗 Token、上次回答缓存命中率和整段对话的总缓存命中率。新回答生成期间，仍显示上一轮已完成的结果。 |
-| **哪天、几点用得最多？** | 展开面板，查看近 7 天小时热图、每日 Token、Token 构成与缓存命中率。也可以点「历史」，切换今日、近 7 天和近 30 天，查看用量和官方额度采样。 |
-| **同时开两个任务，会串数吗？** | 在同一 Codex 实例中，每个窗口跟随自己的任务，独立显示 Token、执行总耗时、自动压缩上下文次数和续跑状态；账号额度共享。 |
-| **长任务因为额度耗尽停了怎么办？** | 可以只为这个任务开启「额度恢复续跑」。监视器确认任务仍因额度耗尽而暂停，且官方额度已恢复，才向原对话发送「继续」或自定义内容。默认关闭，不占用输入框，不覆盖排队消息。 |
+| **额度还够吗？** | 直接读取 Codex 的 5 小时和 7 天剩余额度、重置时间，以及免费重置次数和最早到期时间。 |
+| **刚才那轮用了多少？** | 对照上次回答和整个会话的 Token 用量与缓存命中率。多窗口分别统计任务用量，共享账号额度。 |
+| **回答慢在哪里？** | 分开看首字延迟、估算的正文输出速度和整轮平均速度。 |
+| **哪天、几点最忙？** | 近 7 天的小时热图、每日 Token、Token 构成和缓存命中率。点「历史」回看近 30 天的用量和额度变化。 |
+| **额度用完了怎么办？** | 为长任务开启[额度恢复续跑](#3-额度恢复续跑什么时候触发)，恢复后自动向原对话发送「继续」或自定义消息。 |
 
-## 1. 三步开始使用：让 Codex 帮你安装
+<details>
+<summary>查看极简模式</summary>
 
-1. 在已登录的 Windows 版 Codex 中，复制下面这句话：
+![极简模式隐藏指标名称，只显示 Token 用量、剩余百分比和输出速度](docs/images/monitor-minimal.png)
+
+</details>
+
+## 1. 三步开始使用
+
+1. 把下面这句话发给已登录的 Windows 版 Codex。
 
    ```text
    请帮我安装 https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows 的最新正式版，按仓库 AGENTS.md 操作，验证桌面快捷方式，保留当前 Codex 会话。
    ```
 
 2. 安装完成后，**正常退出 Codex**。
-3. 从桌面的 **Codex Usage Monitor** 快捷方式重新打开。它会一起启动 Codex 和监视器。监控启用后，运行时协调器会在后续原生启动时自动切换到带 CDP 的模式。
+3. 从桌面的 **Codex Usage Monitor** 快捷方式启动。以后需要监视器时也用这个入口，原生图标只启动 Codex。
 
-只看官方订阅和会话用量，**不需要 API Key**。支持 Windows 10/11、Microsoft Store 和非 Store 版 Codex；需要 Node.js 22+，推荐 PowerShell 7。
+<details>
+<summary>系统要求与手动安装</summary>
 
-## 把常看的数字留在输入框旁
+支持 Windows 10/11 的 Microsoft Store 版和非 Store 版 Codex。需要 Node.js 22+，推荐 PowerShell 7。
 
-点击监视条展开面板，勾选想常看的指标。**勾选顺序就是从左到右的显示顺序**；取消后重新勾选即可把一项移到末尾。在「官方订阅 → 设置」里可以切换模式：
+下载并解压[最新正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)的 Windows ZIP，在解压目录运行 `pwsh -NoProfile -File .\install.ps1`，然后按上面的第 2、3 步启动。详见[安装与验证说明](AGENTS.md)。
 
-| 普通模式：保留名称，最多 8 项 | 极简模式：只看数值，最多 14 项 |
-| --- | --- |
-| ![带指标名称的折叠监视条](docs/images/monitor-collapsed.png) | ![只显示数值的极简监视条](docs/images/monitor-minimal.png) |
+监视器通过本机回环地址连接 Codex，不修改应用文件、登录信息或模型配置。遇到安全软件拦截时，请先核对下载来源和拦截记录，切勿直接关闭杀毒软件。
 
-监视条跟随 Codex 任务和 ChatGPT Work 输入区；普通 ChatGPT 聊天、Dot 面板和 Dot 指派的任务不显示。设置里还可以切换中英文、倒计时可视化，以及将官方订阅和 API 的刷新间隔从 60 秒调为 30 秒。
+</details>
 
-**读数怎么看：**
+## 2. 把常看的数字留在输入框旁
 
-- **额度和 Token 是两种统计。** 5 小时、7 天剩余是账户额度；「今日 Token」统计本机订阅用量，「近7天 Token」和累计值以官方汇总为基准。官方汇总延迟不等于额度耗尽。识别为 Pro 时，当前版本的 5 小时项显示 `--`，重置时间看 7 天窗口。官方栏红灯表示本轮读取失败，有上次成功值时会保留它。
-- **社区预告和账户重置分开看。** 可选的预测栏每 5 分钟更新 [Codex Reset Observatory](https://github.com/gussuri/codex-reset-observatory) 的社区概率、重置预告和 Tibo 最新公开动态。预测不参与自动续跑。
-- **第三方 API 按需开启。** 两个 API 栏默认隐藏。「API 账户」看账户余额和请求日志；「API Key」看单个密钥的限额、到期时间和请求状态。需服务商提供用量接口，密钥在本机表单内填写，由 Windows DPAPI 加密保存，不要发到聊天里。
+点击监视条展开面板，**按想要的顺序勾选指标**，再点一次收起。鼠标悬停在名称或数值上，就能看到来源和计算方法。
+
+- **日常使用**　勾选「7 天剩余」「重置时间」「当前会话累计 Token」。
+- **观察长任务**　加上「上次回答消耗 Token」「自动压缩上下文次数」和「额度恢复续跑」。勾选只会固定开关。
+
+在「官方订阅 → 设置」里可切换普通模式（最多 8 项）或极简模式（最多 14 项），开启倒计时可视化、自动更新，或把订阅和 API 的刷新间隔从 60 秒改为 30 秒。
+
+## 3. 额度恢复续跑什么时候触发
+
+**每个对话单独开启，默认关闭。** 在「本会话」里打开右侧开关，任务已因额度耗尽中断时也能开启。
+
+监视器运行时，以下三个条件都满足才会向**原对话**发送一次「继续」或自定义消息。
+
+1. 原任务因官方额度耗尽（`usage_limit_exceeded`）停止，之后没有开始新一轮。
+2. 同一账号的新读数确认受限周期已恢复，其他主额度窗口也有剩余。即使 5 小时额度已满，周额度仍为零时也会继续等。
+3. Codex 可以接收消息。支持官方队列时，会先等已有消息处理完。
+
+手动开始新一轮或关闭开关会取消等待。倒计时归零和社区预测都不会触发续跑。[查看排队与重试说明](docs/troubleshooting.md#8-额度恢复后没有自动续跑)
+
+<details>
+<summary>更多数据源与读数说明</summary>
+
+- **官方订阅**　「今日 Token」统计本机订阅用量，「近7天 Token」和累计值以官方汇总为基准。Pro 的 5 小时项显示 `--`，请看 7 天窗口。红灯表示本次读取失败，显示的可能是上次成功值。
+- **社区预测**　[Codex Reset Observatory](https://github.com/gussuri/codex-reset-observatory) 提供重置概率、预告和 Tibo 动态（`latestTiboActivity`），仅供参考。
+- **第三方 API**　默认隐藏。API 账户可查账户余额和请求日志，首次配置需服务地址、数字用户 ID、访问令牌和累计 Token 基准。API Key 可查单个密钥的限额、到期时间和请求状态，取决于服务商接口。请在[本机配置面板](docs/images/configure-api-key.png)填写密钥，由 Windows DPAPI 加密保存，切勿发到聊天里。
+
+</details>
+
+[指标与计算方法](docs/data-sources.md) · [启动与更新排障](docs/troubleshooting.md) · [反馈问题](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/issues)
 
 ## 本地功能
 
@@ -66,44 +102,12 @@
 
 ### 监控进程的启动与退出
 
-安装器会注册当前用户的隐藏登录协调器。监控启用时，协调器保持运行；任何未带 CDP 的新 Codex 主进程都会在短暂等待后被关闭，并重新以带监视插件的模式启动。已在设置页点击退出、或者监控被禁用时，协调器不会干预新的 Codex 启动。
+监视器随专用快捷方式启动，普通启动 Codex 时不会自动接管。通过快捷方式启动后，Codex 应用内更新仍可触发[监视栏恢复](docs/troubleshooting.md#3-codex-更新后监视栏消失或位置异常)。
 
-从 Codex 菜单正常退出后，协调器等待下次手动启动。每个原生实例只交接一次；带 CDP 的实例在页面加载、重载或退出时均不会再次重启。页面加载超过 180 秒时记录 `cdp-unavailable`，继续等待页面恢复；后台重连只替换监视器进程。
-
-升级安装会切换正在运行的旧协调器，由新版接管现有 CDP 连接并加载插件。协调器区分已连接、等待页面和启动失败；后台超过 180 秒没有有效心跳时会启动替代后台。
-
-在用量设置区域点击「退出监控进程」，再确认退出并关闭，会先停用自动启动和协调器，关闭当前 Codex，再结束用量监视器与旁支保存后台。退出失败会显示原因并允许重试。退出状态会持久保存，后续登录不会自动恢复；重新运行桌面的 `Codex Usage Monitor` 快捷方式即可再次启用。
-
-运行状态和错误分别记录在：
-
-```text
-%LOCALAPPDATA%\CodexUsageMonitor\runtime-control.json
-%LOCALAPPDATA%\CodexUsageMonitor\runtime-supervisor.json
-%LOCALAPPDATA%\CodexUsageMonitor\runtime-supervisor.log
-%LOCALAPPDATA%\CodexUsageMonitor\shutdown.log
-```
-
-协调器只处理通过当前 Codex 安装入口解析出的主进程，并设有短时间重启次数上限，避免更新或异常状态下循环拉起。
+在设置中点击「退出监控进程」并确认，会关闭当前 Codex，再结束用量监视器与旁支保存后台。退出失败时可查看 `%LOCALAPPDATA%\CodexUsageMonitor\shutdown.log`。
 
 这份本地版本包含 AGPL-3.0 衍生代码，来源和许可见 [NOTICE](NOTICE.md)，用于私人修改与运行。
 
-## 文档与维护
+---
 
-- [数据源与指标说明](docs/data-sources.md)：Token 统计口径、缓存命中率、历史图采样、续跑条件和第三方接口配置。
-- [故障排查指南](docs/troubleshooting.md)：快捷方式启动失败、没有监视条、读数过期或设置未保存。
-- v3.3.1 优化额度历史，合并平稳时段的重复读数，保留额度变化和离线空档，让近 30 天的曲线覆盖更完整。可在设置中开启自动更新。[更新日志](CHANGELOG.md) · [下载正式版](https://github.com/JiaYang-BUAA/Codex-Desktop-Usage-Monitor-Windows/releases/latest)
-
-<details>
-<summary>手动安装、API 配置与技术细节</summary>
-
-手动安装：从正式版页面下载并解压 Windows ZIP，运行 `pwsh -NoProfile -File .\install.ps1`，再正常退出 Codex，从桌面专用快捷方式启动。[AGENTS.md](AGENTS.md) 包含安装和验证说明。
-
-API 账户首次配置需要服务地址、数字用户 ID、账户访问令牌和累计 Token 基准；API Key 的服务地址和字段映射可在[配置面板](docs/images/configure-api-key.png)填写。社区动态取自上游响应的 `latestTiboActivity` 字段，无需登录 X。
-
-监视器只通过本机回环地址连接 Codex，不修改 WindowsApps、`app.asar`、登录文件或模型配置。安全软件：项目使用隐藏 PowerShell、Node.js 后台进程和 CDP 参数，可能触发启发式误报。确认安装包来自本仓库后，为项目目录、启动脚本或相关进程添加精确信任规则，或者直接关闭杀毒软件。
-
-</details>
-
-## 来源与贡献
-
-项目的运行时注入思路源自 [Fei-Away/Codex-Dream-Skin](https://github.com/Fei-Away/Codex-Dream-Skin)。由 [+羊（@JiaYang-BUAA）](https://github.com/JiaYang-BUAA) 发起和维护，[Codex（@codex）](https://github.com/codex) 协作开发。代码采用 [MIT License](LICENSE)，第三方说明见 [NOTICE.md](NOTICE.md)。
+由 [+羊](https://github.com/JiaYang-BUAA) 发起和维护，[Codex](https://github.com/codex) 协作开发。运行时注入思路源自 [Fei-Away/Codex-Dream-Skin](https://github.com/Fei-Away/Codex-Dream-Skin)。[MIT License](LICENSE) · [第三方说明](NOTICE.md)

@@ -554,14 +554,23 @@ function Resolve-CodexUsageDesktopQueueCliPath([int]$Port) {
       Where-Object { $_.LocalAddress -in @('127.0.0.1', '::1') } | Select-Object -ExpandProperty OwningProcess -Unique)
     if ($owners.Count -ne 1) { return $null }
     $owner = [int]$owners[0]
-    $processes = @(Get-CimInstance Win32_Process -Filter "ProcessId = $owner OR (ParentProcessId = $owner AND Name = 'codex.exe')" -ErrorAction Stop)
-    $desktop = @($processes | Where-Object { $_.ProcessId -eq $owner -and $_.Name -eq 'ChatGPT.exe' -and $_.CommandLine -and $_.CommandLine -notmatch '(?:^|\s)--type(?:=|\s)' })
+    $desktopProcesses = @(Get-CimInstance Win32_Process -Filter "Name = 'ChatGPT.exe' AND (ProcessId = $owner OR ParentProcessId = $owner)" -ErrorAction Stop)
+    $desktop = @($desktopProcesses | Where-Object { $_.ProcessId -eq $owner -and $_.Name -eq 'ChatGPT.exe' -and $_.CommandLine -and $_.CommandLine -notmatch '(?:^|\s)--type(?:=|\s)' })
     if ($desktop.Count -ne 1) { return $null }
+    # Recent desktops start app-server from an Electron Node utility instead of the main process.
+    $parentIds = @($owner) + @($desktopProcesses | Where-Object {
+      $_.ParentProcessId -eq $owner -and $_.Name -eq 'ChatGPT.exe' -and $_.ExecutablePath -and
+      $_.ExecutablePath -eq $desktop[0].ExecutablePath -and
+      $_.CommandLine -match '(?:^|\s)--type(?:=|\s+)utility(?=\s|$)' -and
+      $_.CommandLine -match '(?:^|\s)--utility-sub-type(?:=|\s+)node\.mojom\.NodeService(?=\s|$)'
+    } | Select-Object -ExpandProperty ProcessId)
+    $parentFilter = ($parentIds | ForEach-Object { "ParentProcessId = $([int]$_)" }) -join ' OR '
+    $children = @(Get-CimInstance Win32_Process -Filter "Name = 'codex.exe' AND ($parentFilter)" -ErrorAction Stop)
     # Match the CLI subcommand after the executable and global config flags.
     # Another child (e.g. exec-server) can mention app-server as an argument.
     $serverCommand = '^\s*(?:"[^"]+"|\S+)(?:\s+(?:-c|--config|--enable|--disable)\s+(?:"(?:[^"\\]|\\.)*"|\S+))*\s+app-server(?:\s+-|\s*$)'
-    $servers = @($processes | Where-Object {
-      $_.ParentProcessId -eq $owner -and $_.Name -eq 'codex.exe' -and $_.ExecutablePath -and
+    $servers = @($children | Where-Object {
+      $_.ParentProcessId -in $parentIds -and $_.Name -eq 'codex.exe' -and $_.ExecutablePath -and
       [IO.Path]::GetFileName($_.ExecutablePath) -eq 'codex.exe' -and
       $_.CommandLine -match $serverCommand -and
       $_.CommandLine -notmatch '(?:^|\s)(?:proxy|daemon|generate-ts|generate-json-schema|help)(?=\s|$)'
@@ -605,18 +614,26 @@ function Resolve-CodexUsageRunnableCliPath {
   }
 
   New-Item -ItemType Directory -Force -Path $MirrorRoot | Out-Null
-  $temporary = Join-Path $MirrorRoot ".$fingerprint-$PID.tmp"
+  $temporary = Join-Path $MirrorRoot ".$fingerprint-$([guid]::NewGuid().ToString('N')).tmp"
   try {
     $sourceStream = $null
     $destinationStream = $null
     try {
       $sourceStream = [IO.File]::Open($sourcePath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-      $destinationStream = [IO.File]::Open($temporary, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None)
+      $destinationStream = [IO.File]::Open($temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
       $sourceStream.CopyTo($destinationStream, 1MB)
       $destinationStream.Flush()
     } finally {
       if ($destinationStream) { $destinationStream.Dispose() }
       if ($sourceStream) { $sourceStream.Dispose() }
+    }
+    # Windows transparently decompresses read-only executable images. Only
+    # compress our new copy, never the Store package or the independent CLI.
+    if ($source.Length -ge 1MB) {
+      try {
+        $compact = Join-Path ([Environment]::SystemDirectory) 'compact.exe'
+        [void](Invoke-CodexUsageProcessWithTimeout -FilePath $compact -ArgumentLine ('/C /Q /EXE:XPRESS8K "' + $temporary + '"') -TimeoutMs 5000)
+      } catch { Write-Verbose 'CLI mirror compression unavailable. Using the regular copy.' }
     }
     if ((Get-Item -LiteralPath $temporary -ErrorAction Stop).Length -ne $source.Length) { throw '复制后的 Codex CLI 大小不一致。' }
     Move-Item -LiteralPath $temporary -Destination $destination -Force
@@ -627,7 +644,8 @@ function Resolve-CodexUsageRunnableCliPath {
   }
 
   Get-ChildItem -LiteralPath $MirrorRoot -Filter 'codex-*.exe' -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.FullName -ne $destination } |
+    Where-Object { $_.FullName -ne $destination -and $_.Name -match '^codex-[a-f0-9]{20}\.exe$' -and
+      -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
     Remove-Item -Force -ErrorAction SilentlyContinue
   return $destination
 }
@@ -713,22 +731,12 @@ function Test-CodexUsagePackagePath([string]$InjectorPath) {
   } catch { return $false }
 }
 
-function Test-CodexUsageManagedInjectorPath([string]$InjectorPath) {
-  if (-not $InjectorPath) { return $false }
-  try {
-    $managedRoot = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\CodexUsageMonitor')).TrimEnd('\') + '\'
-    $full = [IO.Path]::GetFullPath($InjectorPath)
-    return $full.StartsWith($managedRoot, [StringComparison]::OrdinalIgnoreCase) -and
-      $full.Substring($managedRoot.Length) -match '^\d+\.\d+\.\d+[\\/]scripts[\\/]injector\.mjs$'
-  } catch { return $false }
-}
-
 function Get-CodexUsageInjectorProcesses {
   try {
     foreach ($process in Get-CimInstance Win32_Process -Filter "Name = 'node.exe'" -ErrorAction Stop) {
       $commandLine = [string]$process.CommandLine
       $injectorPath = Get-CodexUsageInjectorPathFromCommandLine $commandLine
-      if (-not $injectorPath -or (-not (Test-CodexUsagePackagePath $injectorPath) -and -not (Test-CodexUsageManagedInjectorPath $injectorPath))) { continue }
+      if (-not $injectorPath -or -not (Test-CodexUsagePackagePath $injectorPath)) { continue }
       $port = 0
       $match = [regex]::Match($commandLine, '(?i)(?:^|\s)--port(?:=|\s+)(\d+)(?:\s|$)')
       if ($match.Success) { [void][int]::TryParse($match.Groups[1].Value, [ref]$port) }
@@ -757,18 +765,6 @@ function Test-CodexUsageReusableInjector($State, $InjectorProcess, [string]$Inje
     $InjectorProcess.InjectorPath -eq $InjectorPath -and
     $statePath -eq $InjectorPath -and
     $stateVersion -eq $CodexUsageVersion
-}
-
-function Test-CodexUsageInjectorStartupExpired($State, [int]$TimeoutSeconds = 180) {
-  $lastActivity = [DateTimeOffset]::MinValue
-  foreach ($name in @('startedAt', 'startupVerifiedAt')) {
-    if (-not $State -or -not $State.PSObject.Properties[$name]) { continue }
-    $timestamp = [DateTimeOffset]::MinValue
-    if ([DateTimeOffset]::TryParse([string]$State.$name, [ref]$timestamp) -and $timestamp -gt $lastActivity) {
-      $lastActivity = $timestamp
-    }
-  }
-  return $lastActivity -eq [DateTimeOffset]::MinValue -or ([DateTimeOffset]::UtcNow - $lastActivity).TotalSeconds -ge $TimeoutSeconds
 }
 
 function Get-CodexUsageTargets([int]$Port) {
@@ -904,7 +900,7 @@ function Get-CodexUsageProcessCdpPorts {
   return @(Get-CodexUsageProcessCdpCandidates | Select-Object -ExpandProperty Port -Unique)
 }
 
-function Wait-CodexUsagePendingCdpPort([int]$TimeoutSeconds = 180, [int]$PollMilliseconds = 400) {
+function Wait-CodexUsagePendingCdpPort([int]$TimeoutSeconds = 180, [int]$PollMilliseconds = 400, [int]$ExitGraceMilliseconds = 0) {
   $candidates = @(Get-CodexUsageProcessCdpCandidates)
   $now = [DateTime]::UtcNow
   $pending = @($candidates | Where-Object {
@@ -916,11 +912,30 @@ function Wait-CodexUsagePendingCdpPort([int]$TimeoutSeconds = 180, [int]$PollMil
       return $candidate.Port
     }
   }
-  if ($candidates.Count -gt 0) {
-    $details = ($candidates | Select-Object -First 3 | ForEach-Object { "PID $($_.ProcessId)，端口 $($_.Port)" }) -join '；'
-    throw "Codex 调试端口未就绪（$details）。调试启动进程已超过 $TimeoutSeconds 秒启动期限、已退出或状态无法确认，可能存在上次启动残留。脚本未结束 Codex，请正常退出后重试。"
+  if (!$candidates.Count) { return 0 }
+  # The port can disappear several seconds before the old main process exits.
+  # Share one short grace period across old PIDs, never renew a startup timeout.
+  $timer = [Diagnostics.Stopwatch]::StartNew()
+  $remaining = if ($pending.Count) { 0 } else { $ExitGraceMilliseconds }
+  while ($true) {
+    $current = @(Get-CodexUsageProcessCdpCandidates)
+    # Both callers check all desktop processes again before allowing a launch.
+    if (!$current.Count) { return 0 }
+    $remaining = [Math]::Min([int]$remaining, [int]($ExitGraceMilliseconds - $timer.ElapsedMilliseconds))
+    if ($remaining -le 0) { break }
+    $delay = [Math]::Min([Math]::Max(1, $PollMilliseconds), $remaining)
+    Start-Sleep -Milliseconds $delay
+    $remaining -= $delay
   }
-  return 0
+  if ($ExitGraceMilliseconds -gt 0) {
+    foreach ($item in $current) {
+      if (Test-CodexUsageCdpPort $item.Port) { return $item.Port }
+    }
+    $current = @(Get-CodexUsageProcessCdpCandidates)
+    if (!$current.Count) { return 0 }
+  }
+  $details = ($current | Select-Object -First 3 | ForEach-Object { "PID $($_.ProcessId)，端口 $($_.Port)" }) -join '；'
+  throw "Codex 调试端口未就绪（$details）。仍检测到 Codex 进程，可能正在退出或存在上次启动残留。脚本未结束 Codex，请正常退出后重试。"
 }
 
 function Test-CodexUsageTcpPortAvailable([int]$Port) {
@@ -985,40 +1000,26 @@ function Resolve-CodexUsageCdpPort {
   return 0
 }
 
-function Start-CodexUsagePackagedCodex {
-  [CmdletBinding()]
-  param([Parameter(Mandatory = $true)][ValidateRange(1024, 65535)][int]$Port)
-  # The shortcut and supervisor can reach process creation together. Serialize
-  # that boundary and reuse the existing generation before starting another.
-  $desktopMutex = [Threading.Mutex]::new($false, 'Local\CodexUsageDesktopLaunch')
-  $desktopAcquired = $false
+function Get-CodexUsageUpdateIdentity([int]$Port) {
+  # Bind a later update handoff to the desktop that owned this monitor.
   try {
-    try { $desktopAcquired = $desktopMutex.WaitOne([TimeSpan]::FromSeconds(30)) }
-    catch [Threading.AbandonedMutexException] { $desktopAcquired = $true }
-    if (-not $desktopAcquired) { throw '另一个 Codex 启动操作仍在进行。' }
-    $existing = @(Get-CodexUsageMainCodexProcesses)
-    foreach ($process in $existing) {
-      if ($process.HasCdpArgument -and $process.CommandLine -match '--remote-debugging-port(?:=|\s+)(\d+)') {
-        $existingPort = [int]$Matches[1]
-        if ($existingPort -ge 1024 -and $existingPort -le 65535) {
-          return [pscustomobject]@{ ProcessId = $process.ProcessId; Port = $existingPort; AppUserModelId = $null }
-        }
-      }
+    $apps = @(Get-CimInstance Win32_Process -Filter "Name = 'ChatGPT.exe'" -ErrorAction Stop | Where-Object {
+      $_.CommandLine -notmatch '(?:^|\s)--type(?:=|\s)' -and
+      $_.CommandLine -match "(?:^|\s)--remote-debugging-port(?:=|\s+)$Port(?:\s|$)"
+    })
+    if ($apps.Count -eq 1 -and $apps[0].ExecutablePath -match '\\WindowsApps\\OpenAI\.Codex_(\d+\.\d+\.\d+\.\d+)_[^\\]+__2p2nqsd0c76g0\\app\\ChatGPT\.exe$') {
+      return @{ processId = [int]$apps[0].ProcessId; version = $Matches[1] }
     }
-    if ($existing.Count) { throw 'Codex 原生实例仍在运行，等待协调器完成交接后再试。' }
-    return Start-CodexUsageDesktopProcess -Port $Port
-  } finally {
-    if ($desktopAcquired) { try { $desktopMutex.ReleaseMutex() } catch {} }
-    $desktopMutex.Dispose()
-  }
+  } catch { return $null }
 }
 
-function Start-CodexUsageDesktopProcess {
+function Start-CodexUsagePackagedCodex {
   [CmdletBinding()]
   param(
     [Parameter(Mandatory = $true)]
     [ValidateRange(1024, 65535)]
-    [int]$Port
+    [int]$Port,
+    $Package = $null
   )
   $arguments = @(
     "--remote-debugging-port=$Port",
@@ -1026,12 +1027,11 @@ function Start-CodexUsageDesktopProcess {
     "--remote-allow-origins=http://127.0.0.1:$Port"
   )
   $desktopPath = $null
-  $package = $null
   if ($env:CODEX_USAGE_DESKTOP_PATH) {
     $desktopPath = [IO.Path]::GetFullPath($env:CODEX_USAGE_DESKTOP_PATH)
     if (-not (Test-Path -LiteralPath $desktopPath -PathType Leaf)) { throw "CODEX_USAGE_DESKTOP_PATH 不存在：$desktopPath" }
   } else {
-    $package = Get-CodexUsageAppPackage
+    if (-not $package) { $package = Get-CodexUsageAppPackage }
     if (-not $package) { $desktopPath = Resolve-CodexUsageNonStoreDesktopPath }
   }
   if ($desktopPath) {
@@ -1090,189 +1090,107 @@ function Write-CodexUsageState($State) {
   } finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
 }
 
-
-function Get-CodexUsageRuntimeControl {
-  $controlPath = Join-Path $CodexUsageStateRoot 'runtime-control.json'
-  if (-not (Test-Path -LiteralPath $controlPath -PathType Leaf)) {
-    return [pscustomobject]@{ schemaVersion = 1; enabled = $true; reason = 'default'; updatedAt = $null }
+function Test-CodexUsagePlainDirectory([string]$Path) {
+  $dir = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+  if (-not $dir.PSIsContainer) { return $false }
+  while ($dir) {
+    if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+    $dir = $dir.Parent
   }
+  return $true
+}
+
+function Remove-CodexUsageExpiredLogs($PreviousState) {
   try {
-    $value = Get-Content -LiteralPath $controlPath -Raw -ErrorAction Stop | ConvertFrom-Json
-    if (-not $value -or -not $value.PSObject.Properties['enabled']) { throw 'enabled is missing' }
-    return [pscustomobject]@{
-      schemaVersion = 1
-      enabled = [bool]$value.enabled
-      reason = if ($value.reason) { [string]$value.reason } else { 'persisted' }
-      updatedAt = if ($value.updatedAt) { [string]$value.updatedAt } else { $null }
+    if (-not (Test-CodexUsagePlainDirectory $CodexUsageStateRoot)) { return }
+    $protected = foreach ($record in @($PreviousState, (Get-CodexUsageState))) {
+      if ($record) { $record.stdoutPath; $record.stderrPath }
     }
-  } catch {
-    return [pscustomobject]@{ schemaVersion = 1; enabled = $false; reason = 'invalid-control'; updatedAt = $null }
-  }
-}
-
-function Set-CodexUsageRuntimeControl {
-  [CmdletBinding()]
-  param(
-    [Parameter(Mandatory = $true)][bool]$Enabled,
-    [string]$Reason = 'command'
-  )
-  New-Item -ItemType Directory -Force -Path $CodexUsageStateRoot | Out-Null
-  $controlPath = Join-Path $CodexUsageStateRoot 'runtime-control.json'
-  $temporary = "$controlPath.$PID.tmp"
-  $value = [ordered]@{
-    schemaVersion = 1
-    enabled = $Enabled
-    reason = $Reason
-    updatedAt = (Get-Date).ToString('o')
-  }
-  try {
-    [IO.File]::WriteAllText($temporary, ($value | ConvertTo-Json -Depth 4), $CodexUsageUtf8)
-    Move-Item -LiteralPath $temporary -Destination $controlPath -Force
-    return [pscustomobject]$value
-  } finally {
-    Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue
-  }
-}
-
-function Get-CodexUsageMainCodexProcesses {
-  $result = [Collections.Generic.List[object]]::new()
-  try {
-    foreach ($process in Get-CimInstance Win32_Process -Filter "Name = 'ChatGPT.exe'" -ErrorAction Stop) {
-      $commandLine = [string]$process.CommandLine
-      if ($commandLine -match '(?:^|\s)--type(?:=|\s)') { continue }
-      $createdAt = $null
-      if ($process.CreationDate) {
-        try { $createdAt = ([DateTime]$process.CreationDate).ToUniversalTime() } catch {}
-      }
-      $result.Add([pscustomobject]@{
-        ProcessId = [int]$process.ProcessId
-        ParentProcessId = [int]$process.ParentProcessId
-        CreationDate = $createdAt
-        ExecutablePath = [string]$process.ExecutablePath
-        CommandLine = $commandLine
-        HasCdpArgument = [bool]($commandLine -match '--remote-debugging-port(?:=|\s+)(\d+)')
-      })
-    }
-  } catch {}
-  return $result.ToArray()
-}
-
-function Get-CodexUsageRuntimeSupervisorPathFromCommandLine([string]$CommandLine) {
-  if (-not $CommandLine) { return $null }
-  $match = [regex]::Match($CommandLine, '(?i)(?:^|\s)-File\s+(?:"(?<quoted>[^"]*[\\/]runtime-supervisor\.ps1)"|(?<plain>\S*[\\/]runtime-supervisor\.ps1))')
-  if (-not $match.Success) { return $null }
-  $value = if ($match.Groups['quoted'].Success) { $match.Groups['quoted'].Value } else { $match.Groups['plain'].Value }
-  try { return [IO.Path]::GetFullPath($value) } catch { return $null }
-}
-
-function Get-CodexUsageRuntimeSupervisorProcesses {
-  $result = [Collections.Generic.List[object]]::new()
-  try {
-    foreach ($process in Get-CimInstance Win32_Process -Filter "Name = 'pwsh.exe' OR Name = 'powershell.exe'" -ErrorAction Stop) {
-      $scriptPath = Get-CodexUsageRuntimeSupervisorPathFromCommandLine ([string]$process.CommandLine)
-      if (-not $scriptPath) { continue }
-      $result.Add([pscustomobject]@{
-        ProcessId = [int]$process.ProcessId
-        ParentProcessId = [int]$process.ParentProcessId
-        ScriptPath = $scriptPath
-        CommandLine = [string]$process.CommandLine
-      })
-    }
-  } catch {}
-  return $result.ToArray()
-}
-
-function Start-CodexUsageRuntimeSupervisor {
-  [CmdletBinding()]
-  param(
-    [ValidateRange(1024, 65535)][int]$Port = 9335,
-    [switch]$Replace
-  )
-  $powerShellPath = Resolve-CodexUsagePowerShellPath
-  $scriptPath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'runtime-supervisor.ps1'))
-  if (-not (Test-Path -LiteralPath $scriptPath -PathType Leaf)) { throw "运行时协调器不存在：$scriptPath" }
-  $hiddenLauncher = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'launch-runtime-supervisor-hidden.vbs'))
-  if (-not (Test-Path -LiteralPath $hiddenLauncher -PathType Leaf)) { throw "隐藏协调器启动器不存在：$hiddenLauncher" }
-  $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
-  if (-not (Test-Path -LiteralPath $wscript -PathType Leaf)) { throw "Windows Script Host 不存在：$wscript" }
-  $launchMutex = [Threading.Mutex]::new($false, 'Local\CodexUsageRuntimeSupervisorLaunch')
-  $launchAcquired = $false
-  try {
-    try { $launchAcquired = $launchMutex.WaitOne([TimeSpan]::FromSeconds(15)) }
-    catch [Threading.AbandonedMutexException] { $launchAcquired = $true }
-    if (-not $launchAcquired) { throw '另一个协调器启动操作仍在进行。' }
-    $existing = @(Get-CodexUsageRuntimeSupervisorProcesses)
-    $matching = @($existing | Where-Object { [IO.Path]::GetFullPath($_.ScriptPath) -eq $scriptPath })
-    $process = $null
-    if ($Replace -or -not $matching.Count) {
-      if ($existing.Count -gt 0) { Stop-CodexUsageRuntimeSupervisorProcesses -Force }
-      $arguments = @(('"{0}"' -f $hiddenLauncher), ('"{0}"' -f $powerShellPath), "$Port")
-      $process = Start-Process -FilePath $wscript -ArgumentList $arguments -WindowStyle Hidden -PassThru
-    }
-    $deadline = [DateTime]::UtcNow.AddSeconds(15)
-    do {
-      $matching = @(Get-CodexUsageRuntimeSupervisorProcesses | Where-Object { [IO.Path]::GetFullPath($_.ScriptPath) -eq $scriptPath })
+    $cutoff = [DateTime]::UtcNow.AddDays(-7)
+    foreach ($log in Get-ChildItem -LiteralPath $CodexUsageStateRoot -File -Filter 'injector-*.log') {
+      if ($log.Name -notmatch '^injector-\d+-\d{17}(-error)?\.log$' -or
+          $log.LastWriteTimeUtc -ge $cutoff -or $log.FullName -in $protected -or
+          $log.LinkType -or ($log.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
       try {
-        $statusPath = Join-Path $CodexUsageStateRoot 'runtime-supervisor.json'
-        $status = Get-Content -LiteralPath $statusPath -Raw -ErrorAction Stop | ConvertFrom-Json
-        $ready = @($matching | Where-Object { $_.ProcessId -eq $status.supervisorPid })
-        if ($ready.Count -gt 0 -and $status.supervisorPath -eq $scriptPath -and $status.phase -notin @('disabled', 'failed')) {
-          return $ready[0]
-        }
-      } catch {}
-      if ($process) {
-        $process.Refresh()
-        if ($process.HasExited -and -not $matching.Count) { break }
-      }
-      Start-Sleep -Milliseconds 250
-    } while ([DateTime]::UtcNow -lt $deadline)
-    throw '隐藏协调器未能启动，请查看 runtime-supervisor.log。'
-  } finally {
-    if ($launchAcquired) { try { $launchMutex.ReleaseMutex() } catch {} }
-    $launchMutex.Dispose()
-  }
+        # Only retire a closed log, including when a second launcher is active.
+        [IO.File]::Open($log.FullName, 'Open', 'Read', 'None').Dispose()
+        Remove-Item -LiteralPath $log.FullName -ErrorAction Stop
+      } catch { continue }
+    }
+  } catch { Write-Verbose "Skipping log maintenance: $($_.Exception.Message)" }
 }
 
-function Stop-CodexUsageRuntimeSupervisorProcesses {
-  [CmdletBinding()]
-  param(
-    [ValidateRange(0, 60)][int]$GracefulTimeoutSeconds = 8,
-    [switch]$Force
-  )
-  $initial = @(Get-CodexUsageRuntimeSupervisorProcesses)
-  if (-not $initial.Count) { return }
-  if (-not $Force -and $GracefulTimeoutSeconds -gt 0) {
-    $deadline = [DateTime]::UtcNow.AddSeconds($GracefulTimeoutSeconds)
-    do {
-      $pids = @($initial | ForEach-Object { $_.ProcessId } | Where-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue })
-      if (-not $pids.Count) { return }
-      if ([DateTime]::UtcNow -ge $deadline) { break }
-      Start-Sleep -Milliseconds 250
-    } while ($true)
+# Only fresh installs in the standard version directory get a receipt.
+# An existing or manually modified installation is not an automatic cleanup target.
+function Write-CodexUsageInstallReceipt([string]$Directory, [string[]]$Files) {
+  $standard = Join-Path $env:LOCALAPPDATA "Programs\CodexUsageMonitor\$CodexUsageVersion"
+  if ($Directory -ne $standard -or -not (Test-CodexUsagePlainDirectory $Directory)) { return }
+  $receipts = Join-Path $CodexUsageStateRoot 'updates'
+  New-Item -ItemType Directory -Path $receipts -Force | Out-Null
+  if (-not (Test-CodexUsagePlainDirectory $receipts)) { return }
+  $hashes = @{}
+  foreach ($file in $Files) {
+    $hashes[$file.Replace('/','\')] = (Get-FileHash -LiteralPath (Join-Path $CodexUsageRoot $file) -Algorithm SHA256).Hash
   }
-  foreach ($process in @(Get-CodexUsageRuntimeSupervisorProcesses)) {
-    Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
-  }
-}
-
-function Stop-CodexUsageCodexProcessGeneration {
-  [CmdletBinding()]
-  param([int[]]$RootProcessIds = @())
-  $roots = @($RootProcessIds | Where-Object { $_ -gt 0 } | Select-Object -Unique)
-  if (-not $roots.Count) { return }
-  $selected = [Collections.Generic.HashSet[int]]::new()
-  foreach ($rootId in $roots) { [void]$selected.Add($rootId) }
+  $receipt = Join-Path $receipts "installed-$CodexUsageVersion.json"
+  $stream = [IO.File]::Open($receipt, 'CreateNew', 'Write', 'None')
   try {
-    $processes = @(Get-CimInstance Win32_Process -Filter "Name = 'ChatGPT.exe'" -ErrorAction Stop)
-    do {
-      $added = $false
-      foreach ($process in $processes) {
-        if ($selected.Contains([int]$process.ParentProcessId) -and $selected.Add([int]$process.ProcessId)) { $added = $true }
+    $bytes = $CodexUsageUtf8.GetBytes(($hashes | ConvertTo-Json -Compress))
+    $stream.Write($bytes, 0, $bytes.Length)
+  } finally { $stream.Dispose() }
+}
+
+function Remove-CodexUsagePristineVersion($Directory, $Receipt) {
+  if ($Receipt.LinkType -or $Receipt.Length -gt 256KB -or -not (Test-CodexUsagePlainDirectory $Directory.FullName)) { return }
+  $hashes = Get-Content -LiteralPath $Receipt.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+  if (-not $hashes.VERSION -or -not $hashes.'scripts\injector.mjs' -or -not $hashes.'config\package-files.json') { return }
+  $dirs = @($Directory.FullName)
+  $files = @()
+  for ($i = 0; $i -lt $dirs.Count; $i++) {
+    foreach ($item in Get-ChildItem -LiteralPath $dirs[$i] -Force -ErrorAction Stop) {
+      if ($item.LinkType -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return }
+      $relative = $item.FullName.Substring($Directory.FullName.Length + 1)
+      if ($item.PSIsContainer) {
+        if (-not @($hashes.PSObject.Properties.Name | Where-Object { $_.StartsWith("$relative\") }).Count) { return }
+        $dirs += $item.FullName
+      } else {
+        if (-not $hashes.PSObject.Properties[$relative] -or $item.Length -gt 64MB -or
+            (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ne $hashes.$relative) { return }
+        $files += $item.FullName
       }
-    } while ($added)
-  } catch {}
-  foreach ($processId in @($selected)) {
-    Stop-Process -Id $processId -Force -ErrorAction SilentlyContinue
+    }
+  }
+  if ($files.Count -ne @($hashes.PSObject.Properties).Count -or
+      [IO.File]::ReadAllText((Join-Path $Directory.FullName 'VERSION')).Trim() -ne $Directory.Name) { return }
+  # Delete only the checked files. A newly arrived file prevents removing its directory.
+  foreach ($file in $files) { [IO.File]::Delete($file) }
+  for ($i = $dirs.Count - 1; $i -ge 0; $i--) { [IO.Directory]::Delete($dirs[$i], $false) }
+  [IO.File]::Delete($Receipt.FullName)
+}
+
+function Remove-CodexUsageSupersededVersions([string]$PreviousVersion) {
+  $base = Join-Path $env:LOCALAPPDATA 'Programs\CodexUsageMonitor'
+  $receipts = Join-Path $CodexUsageStateRoot 'updates'
+  if ($CodexUsageRoot -ne (Join-Path $base $CodexUsageVersion) -or
+      $PreviousVersion -notmatch '^\d+\.\d+\.\d+$' -or [version]$PreviousVersion -ge [version]$CodexUsageVersion -or
+      -not (Test-CodexUsagePlainDirectory $receipts) -or -not (Test-CodexUsagePlainDirectory $CodexUsageRoot)) { return }
+  $runtime = Get-CodexUsageState
+  if (-not $runtime -or $runtime.startupPhase -ne 'ready' -or -not $runtime.startupVerifiedAt -or
+      $runtime.injectorPath -ne (Join-Path $CodexUsageRoot 'scripts\injector.mjs') -or
+      -not (Test-Path -LiteralPath (Join-Path $base "$PreviousVersion\scripts\injector.mjs") -PathType Leaf)) { return }
+  $active = $null
+  foreach ($directory in Get-ChildItem -LiteralPath $base -Directory -ErrorAction Stop) {
+    if ($directory.Name -notmatch '^\d+\.\d+\.\d+$' -or [version]$directory.Name -ge [version]$PreviousVersion) { continue }
+    $receipt = Join-Path $receipts "installed-$($directory.Name).json"
+    if (-not (Test-Path -LiteralPath $receipt -PathType Leaf)) { continue }
+    if (-not $active) {
+      $active = Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='pwsh.exe' OR Name='powershell.exe'" -Property CommandLine -ErrorAction Stop
+      if (-not $active) { return }
+    }
+    $prefix = $directory.FullName + '\'
+    if ($active | Where-Object { ([string]$_.CommandLine).Replace('/','\').IndexOf($prefix, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) { continue }
+    try { Remove-CodexUsagePristineVersion $directory (Get-Item -LiteralPath $receipt) }
+    catch { Write-Verbose "Skipping old monitor version: $($_.Exception.Message)" }
   }
 }
 
@@ -1283,11 +1201,14 @@ function Complete-CodexUsagePendingUpdate([string]$InjectorPath) {
   try {
     $update = Get-Content -LiteralPath $updatePath -Raw | ConvertFrom-Json
     if ($update.status -ne 'waiting-ui' -or $update.installedVersion -ne $CodexUsageVersion -or $update.installedInjectorPath -ne $InjectorPath) { return }
+    $previousVersion = $update.currentVersion
     $update.status = 'installed'
     $update.currentVersion = $CodexUsageVersion
     $update.checkedAt = (Get-Date).ToUniversalTime().ToString('o')
     [IO.File]::WriteAllText($temporary, ($update | ConvertTo-Json), $CodexUsageUtf8)
     Move-Item -LiteralPath $temporary -Destination $updatePath -Force
+    try { Remove-CodexUsageSupersededVersions $previousVersion }
+    catch { Write-Verbose "Skipping version maintenance: $($_.Exception.Message)" }
   } catch { Write-Warning "更新状态记录失败：$($_.Exception.Message)" }
   finally { Remove-Item -LiteralPath $temporary -Force -ErrorAction SilentlyContinue }
 }

@@ -87,6 +87,7 @@ if (-not $SkipShortcut) {
   }
 }
 
+$freshInstall = -not (Test-Path -LiteralPath $installDirectory)
 New-Item -ItemType Directory -Force -Path $installDirectory | Out-Null
 foreach ($relative in $files) {
   $source = Join-Path $sourceRoot $relative
@@ -99,10 +100,12 @@ foreach ($relative in $files) {
 if (-not $SkipShortcut) {
   $launcherInstaller = Join-Path $installDirectory 'scripts\install-monitor-launcher.ps1'
   & $launcherInstaller -Port $Port -DestinationDirectory $ShortcutDirectory
-  $runtimeSupervisorInstaller = Join-Path $installDirectory 'scripts\install-runtime-supervisor.ps1'
-  & $runtimeSupervisorInstaller -Port $Port
 }
 
+if ($freshInstall) {
+  try { Write-CodexUsageInstallReceipt $installDirectory $files }
+  catch { Write-Verbose "Skipping optional install receipt: $($_.Exception.Message)" }
+}
 Write-Host "Codex Usage Monitor $version installed to: $installDirectory"
 if ($SkipShortcut) {
   Write-Host 'Shortcut creation was skipped.'

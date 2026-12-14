@@ -100,8 +100,6 @@ try {
   if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'Installed update could not be verified.' }
   $installedVersion = $Version
   Write-UpdateState 'waiting-ui'
-  . (Join-Path $installedRoot 'scripts\monitor-utils.ps1')
-  if ((Get-CodexUsageRuntimeControl).enabled) { [void](Start-CodexUsageRuntimeSupervisor -Port $Port) }
   & $launcher -Port $Port -Replace
   $runtime = Get-Content -LiteralPath (Join-Path $stateRoot 'state.json') -Raw | ConvertFrom-Json
   if ($runtime.runtimeVersion -ne $Version -or [int]$runtime.injectorPid -le 0 -or

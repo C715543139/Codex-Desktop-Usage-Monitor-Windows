@@ -78,8 +78,14 @@ window.Element.prototype.getBoundingClientRect = function getBoundingClientRect(
 const now = Date.now();
 const currentThreadId = "019fb3b1-2638-7bb0-9a90-ec83b5bca0f2";
 const otherThreadId = "019fb3b1-2638-7bb0-9a90-ec83b5bca0f4";
+const speedMetrics = [
+  { id: "lastOutputSpeed", value: "39.9 tok/s", label: "输出速度", short: "速度", english: "Output speed", hint: /扣除推理.*不足 1 秒/ },
+  { id: "firstTokenLatency", value: "55.4s", label: "首字延迟", short: "首字", english: "Time to first token", hint: /首个 Token/ },
+  { id: "turnOutputSpeed", value: "26.1 tok/s", label: "综合速度", short: "均速", english: "Turn average speed", hint: /等待工具/ },
+];
 const primaryResetsAt = new Date(2026, 6, 24, 12, 0).getTime() / 1000;
 const secondaryResetsAt = new Date(2026, 6, 30, 7, 0).getTime() / 1000;
+const tiboPost = "Codex 使用额度已面向所有付费套餐重置。\n\n" + "More details. ".repeat(40) + "\n最后一行";
 const usage = {
   schemaVersion: 2,
   currentThreadId,
@@ -105,6 +111,10 @@ const usage = {
         { id: "primaryRemaining", label: "5小时剩余", display: "5小时 75%", value: "75%", resetsAt: primaryResetsAt, defaultVisible: true },
         { id: "secondaryRemaining", label: "7天剩余", display: "7天 44%", value: "44%", resetsAt: secondaryResetsAt, defaultVisible: false },
         { id: "primaryReset", label: "5小时重置", display: "重置 07-24 12:00", value: "07-24 12:00", defaultVisible: false },
+        { id: "freeResetCount", value: "1", defaultVisible: false },
+        { id: "freeResetExpiresAt", value: "12-26 13:56", defaultVisible: false },
+        { id: "currentStreakDays", value: "28", defaultVisible: false },
+        { id: "longestStreakDays", value: "32", defaultVisible: false },
         { id: "todayTokens", label: "今日 token", display: "今日 128k", value: "128,000", defaultVisible: true },
         { id: "last7DaysTokens", label: "近7天 Token", display: "近7天 240万", value: "240万", defaultVisible: false },
         { id: "lifetimeTokens", label: "累计 token", display: "累计 12m", value: "12,000,000", defaultVisible: false },
@@ -137,7 +147,7 @@ const usage = {
       id: "reset-forecast", label: "重置概率预测（仅供参考）", accountType: "forecast", status: "ready", nextRefreshAt: now + 300000,
       resetMethod: "banked",
       latestActivity: {
-        text: "Codex 使用额度已面向所有付费套餐重置。",
+        text: tiboPost,
         createdAt: now - 3600000,
         sourceUrl: "https://x.com/thsottiaux/status/2094588317245509959",
       },
@@ -283,16 +293,52 @@ try {
   assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-222px");
   assert.deepEqual(columns.map((column) => column.querySelector(".usage-column-heading").textContent), ["本会话", "官方订阅", "重置概率预测（仅供参考）", "API 账户", "API Key"]);
   assert.deepEqual(columns.map((column) => column.dataset.status), ["ready", "ready", "ready", "loading", "error"]);
-  assert.deepEqual(columns.map((column) => column.querySelectorAll(".usage-detail-row").length), [7, 6, 4, 8, 4]);
+  assert.deepEqual(columns.map((column) => column.querySelectorAll(".usage-detail-row").length), [10, 10, 4, 8, 4]);
+  const checkMetricHints = (language) => {
+    const hints = new Map();
+    for (const row of host.shadowRoot.querySelectorAll(".usage-detail-row")) {
+      const input = row.querySelector("input[data-metric]");
+      const { source, metric } = input.dataset;
+      const key = `${source}:${metric}`;
+      const hint = row.title;
+      assert.ok(hint.length > 12, `${key} has an explanation even without a reading`);
+      assert.equal(/\p{Script=Han}/u.test(hint), language === "zh", key);
+      assert.equal(row.querySelector(".usage-detail-label").closest("[title]").title, hint);
+      assert.equal(input.getAttribute("aria-description"), hint);
+      const value = row.querySelector(".usage-detail-value, .usage-inline-toggle");
+      assert.ok(value.title.includes(hint), `hovering the value also explains ${key}`);
+      if (source === "reset-forecast") assert.ok(hint.includes(metric.match(/\d+/)[0]));
+      hints.set(key, hint);
+    }
+    assert.equal(hints.size, 36);
+    assert.notEqual(hints.get("official:todayTokens"), hints.get("api-account:todayTokens"));
+    assert.match(hints.get("api-account:todayTokens"), /API/);
+    for (const item of host.shadowRoot.querySelectorAll(".usage-summary-item[data-metric]")) {
+      const key = `${item.dataset.source}:${item.dataset.metric}`;
+      assert.ok(item.title.includes(hints.get(key)), `collapsed hint for ${key}`);
+    }
+  };
+  checkMetricHints("zh");
+  assert.match(host.shadowRoot.querySelector(".usage-refresh-countdown").title, /刷新/);
+  assert.match(host.shadowRoot.querySelector('[data-metric="lastModel"]').closest(".usage-detail-row")
+    .querySelector(".usage-detail-value").title, /gpt-5\.6-sol/);
   const tiboActivity = columns[2].querySelector(".usage-tibo-activity");
   assert.equal(tiboActivity.querySelector(".usage-tibo-activity-label").textContent, "Tibo 最新动态");
   assert.equal(host.shadowRoot.querySelector(".usage-reset-method").textContent, "预告方式：发放重置卡");
-  assert.equal(tiboActivity.querySelector(".usage-tibo-activity-text").textContent, "Codex 使用额度已面向所有付费套餐重置。");
+  assert.equal(tiboActivity.querySelector(".usage-tibo-activity-text").textContent, tiboPost);
   assert.equal(tiboActivity.querySelector(".usage-tibo-activity-link").textContent, "打开 X");
   assert.equal(tiboActivity.querySelector(".usage-tibo-activity-link").href, "https://x.com/thsottiaux/status/2094588317245509959");
   assert.match(tiboActivity.querySelector(".usage-tibo-activity-time").textContent, /^发布于 \d{2}-\d{2} \d{2}:\d{2}$/);
-  assert.match(host.shadowRoot.querySelector("style").textContent, /\.usage-tibo-activity-text\s*\{[\s\S]*?-webkit-line-clamp:\s*3;/);
-  assert.deepEqual([...columns[0].querySelectorAll('input[data-source="session"][data-metric]')].map((input) => input.dataset.metric), ["currentTaskTokens", "lastTurnTokens", "cacheHitRate", "lastTurnCacheHitRate", "contextCompactions", "executionTime", "autoResume"]);
+  const activityStyle = host.shadowRoot.querySelector("style").textContent.match(/\.usage-tibo-activity-text\s*\{([^}]*)\}/)[1];
+  assert.doesNotMatch(activityStyle, /line-clamp|overflow:\s*hidden/);
+  assert.match(activityStyle, /white-space:\s*pre-wrap/);
+  assert.match(activityStyle, /overflow-wrap:\s*anywhere/);
+  assert.deepEqual([...columns[0].querySelectorAll('input[data-source="session"][data-metric]')].map((input) => input.dataset.metric), ["currentTaskTokens", "lastTurnTokens", "cacheHitRate", "lastTurnCacheHitRate", ...speedMetrics.map(({ id }) => id), "contextCompactions", "executionTime", "autoResume"]);
+  for (const { id } of speedMetrics) {
+    const input = columns[0].querySelector(`input[data-metric="${id}"]`);
+    assert.equal(input.checked, false);
+    assert.equal(input.closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "--");
+  }
   assert.equal(columns[0].querySelector('[data-metric="executionTime"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "执行总耗时");
   assert.equal(columns[0].querySelector('[data-metric="executionTime"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "11分31秒");
   assert.equal(host.shadowRoot.querySelector('[data-metric="currentStatus"]'), null);
@@ -325,6 +371,18 @@ try {
   assert.equal(columns[1].querySelector('[data-metric="last7DaysTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "240万");
   assert.equal(columns[1].querySelector('[data-metric="lifetimeTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "1200万");
   assert.equal(columns[1].querySelector('[data-metric="requestStatus"]'), null);
+  const officialInput = id => host.shadowRoot.querySelector(`input[data-source="official"][data-metric="${id}"]`);
+  const officialText = id => officialInput(id).closest(".usage-detail-row").querySelector(".usage-detail-value").textContent;
+  for (const [id, value] of Object.entries({
+    freeResetCount: "1 次", freeResetExpiresAt: "12-26 13:56", currentStreakDays: "28 天", longestStreakDays: "32 天",
+  })) {
+    assert.equal(officialText(id),value);
+    assert.equal(officialInput(id).checked,false);
+    officialInput(id).click();
+    const summary = host.shadowRoot.querySelector(`.usage-summary-item[data-metric="${id}"]`);
+    assert.ok(summary.textContent.includes(value.replace(/ (次|天)/,"$1")) || summary.textContent.includes(value));
+    officialInput(id).click();
+  }
   const usageWithoutTaskMetrics = structuredClone(usage);
   usageWithoutTaskMetrics.sources.session.status = "unavailable";
   usageWithoutTaskMetrics.sources.session.metrics = [];
@@ -332,7 +390,7 @@ try {
   const unavailableSessionColumn = host.shadowRoot.querySelector('.usage-column[data-status="unavailable"]');
   assert.ok(unavailableSessionColumn);
   assert.equal(unavailableSessionColumn.querySelector(".usage-status").getAttribute("aria-label"), "暂无数据");
-  assert.deepEqual([...unavailableSessionColumn.querySelectorAll(".usage-detail-value")].map((item) => item.textContent), ["--", "--", "--", "--", "--", "--"]);
+  assert.deepEqual([...unavailableSessionColumn.querySelectorAll(".usage-detail-value")].map((item) => item.textContent), Array(9).fill("--"));
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage), true);
   assert.deepEqual(columns.map((column) => column.querySelector(".usage-status").getAttribute("aria-label")), ["正常", "正常", "正常", "请求中", "请求失败"]);
   const limitedUsage = structuredClone(usage);
@@ -360,7 +418,7 @@ try {
   assert.equal(host.shadowRoot.querySelectorAll(".usage-mode-switches > .usage-mode-toggle input[type=checkbox]").length, 8);
   assert.equal(host.shadowRoot.querySelector(".usage-mode-toggle-api"), null);
   assert.equal(host.shadowRoot.querySelector('input[data-setting="autoResume"]').checked, false);
-  assert.equal(host.shadowRoot.querySelector('input[data-setting="autoResume"]').title, "自动续跑已启用");
+  assert.match(host.shadowRoot.querySelector('input[data-setting="autoResume"]').title, /关闭.*\n.*额度恢复/);
   assert.equal(host.shadowRoot.querySelector('input[data-setting="autoResume"]').closest(".usage-column").querySelector(".usage-column-heading").textContent, "本会话");
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "继续");
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').closest(".usage-auto-resume-field").querySelector(".usage-auto-resume-label").textContent, "续跑发送内容");
@@ -383,6 +441,7 @@ try {
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).autoResumeThreads[currentThreadId].enabled, true);
   assert.equal(host.shadowRoot.querySelector(".usage-popover").hidden, false);
   assert.equal(host.shadowRoot.querySelector('.usage-detail-row input[data-setting="autoResume"]').checked, true);
+  assert.match(host.shadowRoot.querySelector('.usage-detail-row input[data-setting="autoResume"]').title, /已启用/);
   summaryResume = host.shadowRoot.querySelector('.usage-summary-item[data-metric="autoResume"]');
   summaryResume.querySelector('input[data-summary-setting="autoResume"]').click();
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).autoResumeThreads[currentThreadId].enabled, false);
@@ -390,6 +449,7 @@ try {
   host.shadowRoot.querySelector('input[data-setting="minimalMode"]').click();
   summaryResume = host.shadowRoot.querySelector('.usage-summary-item[data-metric="autoResume"]');
   assert.equal(summaryResume.textContent, "");
+  assert.match(summaryResume.title, /关闭.*\n.*额度恢复/);
   assert.ok(summaryResume.querySelector('input[data-summary-setting="autoResume"]'));
   host.shadowRoot.querySelector('input[data-setting="minimalMode"]').click();
   assert.equal(host.shadowRoot.querySelector('.usage-summary-item[data-metric="autoResume"]').textContent, "续跑");
@@ -401,23 +461,23 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 250));
   assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-column-heading")].map((item) => item.textContent), ["本会话", "官方订阅", "重置概率预测（仅供参考）"]);
   assert.equal(host.shadowRoot.querySelector(".usage-columns").style.getPropertyValue("--usage-column-count"), "3");
-  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "230px 230px 160px");
-  assert.equal(host.style.getPropertyValue("--usage-popover-width"), "660px");
+  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "240px 240px 160px");
+  assert.equal(host.style.getPropertyValue("--usage-popover-width"), "680px");
   assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-176px");
   assert.equal(host.shadowRoot.querySelector('.usage-column[data-status="ready"] + .usage-column .usage-column-footer') !== null, true);
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showApiColumns, false);
   host.shadowRoot.querySelector('input[data-setting="showResetForecast"]').click();
   await new Promise((resolve) => setTimeout(resolve, 250));
   assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-column-heading")].map((item) => item.textContent), ["本会话", "官方订阅"]);
-  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "230px 230px");
-  assert.equal(host.style.getPropertyValue("--usage-popover-width"), "500px");
+  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "240px 240px");
+  assert.equal(host.style.getPropertyValue("--usage-popover-width"), "520px");
   assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-16px");
   host.shadowRoot.querySelector('input[data-setting="showApiColumns"]').click();
   await new Promise((resolve) => setTimeout(resolve, 250));
   assert.deepEqual([...host.shadowRoot.querySelectorAll(".usage-column-heading")].map((item) => item.textContent), ["本会话", "官方订阅", "API 账户", "API Key"]);
-  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "230px 230px 230px 170px");
-  assert.equal(host.style.getPropertyValue("--usage-popover-width"), "900px");
-  assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-138px");
+  assert.equal(host.style.getPropertyValue("--usage-column-widths"), "240px 240px 230px 170px");
+  assert.equal(host.style.getPropertyValue("--usage-popover-width"), "920px");
+  assert.equal(host.style.getPropertyValue("--usage-popover-shift"), "-158px");
   assert.equal(JSON.parse(window.localStorage.getItem("codex-usage-monitor-settings-v2")).showApiColumns, true);
   host.shadowRoot.querySelector('input[data-setting="showResetForecast"]').click();
   await new Promise((resolve) => setTimeout(resolve, 250));
@@ -557,7 +617,13 @@ try {
 
   const otherUsage = structuredClone(usage);
   otherUsage.currentThreadId = otherThreadId;
+  const previousEditor = host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]');
+  previousEditor.focus();
+  previousEditor.value = "Uncommitted text for A";
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(otherUsage), true);
+  assert.equal(previousEditor.isConnected, false, "changing threads must retire the previous thread's focused editor");
+  previousEditor.dispatchEvent(new window.Event("change", { bubbles: true }));
+  assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "继续");
   assert.equal(host.shadowRoot.querySelector('input[data-setting="autoResume"]').checked, false);
   host.shadowRoot.querySelector('input[data-setting="autoResume"]').click();
   const otherMessageInput = host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]');
@@ -568,7 +634,25 @@ try {
   assert.equal(independentSettings.autoResumeThreads[currentThreadId].message, "请继续完成当前任务");
   assert.equal(independentSettings.autoResumeThreads[otherThreadId].enabled, true);
   assert.equal(independentSettings.autoResumeThreads[otherThreadId].message, "继续 B");
+  host.shadowRoot.querySelector('[data-configure-source="api-account"]').click();
+  const focusedApiInput = host.shadowRoot.querySelector('[data-config-field="baseUrl"]');
+  focusedApiInput.focus();
   assert.equal(window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage), true);
+  assert.equal(host.shadowRoot.activeElement, focusedApiInput, "switching threads preserves the unrelated API editor");
+  assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "请继续完成当前任务");
+  const changedQuota = structuredClone(usage);
+  changedQuota.sources.official.metrics[0].value = "63%";
+  const compactQuota = host.shadowRoot.querySelector('.usage-summary-item[data-metric="primaryRemaining"]');
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(changedQuota);
+  assert.match(host.shadowRoot.querySelector('.usage-column[data-source="official"]').textContent, /63%/,
+    "typing in the API form must not freeze the official quota in the expanded panel");
+  assert.equal(host.shadowRoot.activeElement, focusedApiInput);
+  assert.equal(host.shadowRoot.querySelector('.usage-summary-item[data-metric="primaryRemaining"]'), compactQuota,
+    "a data update must keep the collapsed hover target mounted");
+  assert.match(compactQuota.title, /63%/);
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
+  assert.match(compactQuota.title, /75%/);
+  host.shadowRoot.querySelector('[data-configure-source="api-account"]').click();
   assert.equal(host.shadowRoot.querySelector('input[data-setting="autoResume"]').checked, true);
   assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]').value, "请继续完成当前任务");
 
@@ -617,6 +701,14 @@ try {
 
   const stableInput = host.shadowRoot.querySelector('[data-source="api-account"][data-metric="totalTokens"]');
   stableInput.focus();
+  const initialColumns = [...host.shadowRoot.querySelectorAll(".usage-column")];
+  const refreshedSession = structuredClone(usage);
+  refreshedSession.sources.session.metrics.find(metric => metric.id === "currentTaskTokens").value = "3900万";
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(refreshedSession);
+  assert.equal(host.shadowRoot.activeElement, stableInput, "a session update keeps keyboard focus in an unchanged column");
+  assert.match(host.shadowRoot.querySelector('.usage-column[data-source="session"]').textContent, /3900万/);
+  assert.ok(initialColumns.slice(1).every(column => column.isConnected), "only the changed column should be rebuilt");
+  window.__CODEX_USAGE_MONITOR_STATE__.updateUsage(usage);
   await new Promise((resolve) => setTimeout(resolve, 1100));
   assert.equal(host.shadowRoot.querySelector('[data-source="api-account"][data-metric="totalTokens"]'), stableInput);
   stableInput.blur();
@@ -674,6 +766,7 @@ try {
   assert.match(window.__CODEX_USAGE_MONITOR_STATE__.diagnose().strategy, /composer|editable/);
 
   host.shadowRoot.querySelector('input[data-setting="englishUi"]').click();
+  checkMetricHints("en");
   assert.deepEqual(
     [...host.shadowRoot.querySelectorAll(".usage-column")].map((column) => column.querySelector(".usage-column-heading").textContent),
     ["Session", "Official Subscription", "Reset Probability (FYI)", "API Account", "API Key"],
@@ -686,6 +779,10 @@ try {
   assert.equal(host.shadowRoot.querySelector('input[data-metric="secondaryRemaining"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "resets 07-30 07:00 · 44%");
   assert.equal(host.shadowRoot.querySelector('input[data-source="official"][data-metric="todayTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "128K");
   assert.equal(host.shadowRoot.querySelector('input[data-source="official"][data-metric="lifetimeTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "12M");
+  assert.equal(officialText("freeResetCount"), "1 reset");
+  assert.equal(officialText("freeResetExpiresAt"), "12-26 13:56");
+  assert.equal(officialText("currentStreakDays"), "28 days");
+  assert.equal(officialText("longestStreakDays"), "32 days");
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="currentTaskTokens"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "Current session tokens");
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="executionTime"]').closest(".usage-detail-row").querySelector(".usage-detail-label").textContent, "Total execution time");
   assert.equal(host.shadowRoot.querySelector('input[data-source="session"][data-metric="executionTime"]').closest(".usage-detail-row").querySelector(".usage-detail-value").textContent, "11m31s");
@@ -846,6 +943,17 @@ try {
   assert.ok(window.__CODEX_USAGE_MONITOR_STATE__.ensure(), "a ChatGPT side composer must not hide the main Codex monitor");
   const placement = placementModule.findPlacement("codex-usage-monitor");
   assert.ok(wrapper.contains(placement.composer), "fresh selection must exclude the ChatGPT side composer");
+  const sideField = chatSide.querySelector('[contenteditable]');
+  const sideRect = sideField.getBoundingClientRect.bind(sideField);
+  let sideMeasurements = 0;
+  sideField.getBoundingClientRect = () => { sideMeasurements++; return sideRect(); };
+  for (let i = 0; i < 5; i++) assert.ok(window.__CODEX_USAGE_MONITOR_STATE__.ensure());
+  assert.equal(sideMeasurements, 0, "a valid preferred composer should avoid measuring unrelated editors");
+  wrapper.setAttribute("inert", "");
+  chatSide.querySelector('[contenteditable]').removeAttribute("aria-label");
+  assert.ok(chatSide.contains(placementModule.findPlacement("codex-usage-monitor", placement.composer).composer),
+    "an ineligible preferred composer must fall back to a new eligible composer");
+  wrapper.removeAttribute("inert");
   chatSide.remove();
   assert.equal(JSON.stringify(window.__CODEX_USAGE_MONITOR_STATE__.getSettings()), savedModeSettings);
 
@@ -1030,7 +1138,8 @@ try {
   };
   const timedUsage = (overrides = {}) => ({ ...usage, sources: { ...usage.sources, session: {
     ...usage.sources.session, metrics: usage.sources.session.metrics.map((metric) => metric.id === "executionTime"
-      ? { ...metric, durationMs: 3600000, estimated: true, running: true, sampledAt: new Date(now).toISOString(), ...overrides } : metric),
+      ? { ...metric, durationMs: 3600000, estimated: true, running: true, sampledAt: new Date(now).toISOString(), ...overrides } : metric)
+      .concat(speedMetrics.map(({ id, value }) => ({ id, value }))),
   } } });
   try {
     window.__CODEX_USAGE_MONITOR__ = timedUsage();
@@ -1042,34 +1151,120 @@ try {
     assert.equal(host.shadowRoot.querySelector('[data-metric="currentStatus"]'), null);
     const durationDetail = () => host.shadowRoot.querySelector('[data-duration-value]');
     const durationSummary = () => host.shadowRoot.querySelector('.usage-summary-item[data-metric="executionTime"]');
-    assert.equal(durationDetail().textContent, "≈1时00分00秒");
-    assert.equal(durationSummary().textContent, "耗时 ≈1时00分00秒");
+    assert.equal(durationDetail().textContent, "1时00分00秒");
+    assert.equal(durationSummary().textContent, "耗时 1时00分00秒");
+    assert.match(durationSummary().title, /含估算值/);
     const unchangedInput = host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]');
     clockNow += 2500;
     tick();
-    assert.equal(durationDetail().textContent, "≈1时00分02秒");
-    assert.equal(durationSummary().textContent, "耗时 ≈1时00分02秒");
+    assert.equal(durationDetail().textContent, "1时00分02秒");
+    assert.equal(durationSummary().textContent, "耗时 1时00分02秒");
     assert.equal(host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]'), unchangedInput, "clock does not rebuild controls");
     clockNow = now + 86400000;
     tick();
-    assert.equal(durationDetail().textContent, "≈1时01分00秒+", "stale feed cannot count an entire offline day");
+    assert.equal(durationDetail().textContent, "1时01分00秒+", "stale feed cannot count an entire offline day");
     assert.match(durationDetail().title, /记录不完整/);
     monitor.updateUsage(timedUsage({ durationMs: 3599000, estimated: false, running: false }));
     assert.equal(durationDetail().textContent, "59分59秒", "official duration replaces estimate");
     clockNow += 5000;
     tick();
     assert.equal(durationDetail().textContent, "59分59秒", "completed execution remains frozen");
+    const speedRow = (id) => host.shadowRoot.querySelector(`input[data-metric="${id}"]`).closest(".usage-detail-row");
+    const speedSummary = (id) => host.shadowRoot.querySelector(`.usage-summary-item[data-metric="${id}"]`);
+    const speedDetail = (id) => speedRow(id).querySelector(".usage-detail-value");
+    const liveUsage = (durationMs, outputTokens, latency, upperBound = false) => {
+      const snapshot = timedUsage();
+      for (const metric of snapshot.sources.session.metrics) {
+        if (!speedMetrics.some(({ id }) => id === metric.id)) continue;
+        Object.assign(metric, { running: true, durationMs, sampledAt: new Date(clockNow).toISOString() });
+        if (metric.id === "firstTokenLatency") {
+          metric.waiting = !latency;
+          metric.upperBound = upperBound;
+          metric.value = latency || `…${(durationMs / 1000).toFixed(1)}s`;
+        } else if (metric.id === "turnOutputSpeed") {
+          metric.outputTokens = outputTokens;
+          metric.value = outputTokens ? `${(outputTokens * 1000 / durationMs).toFixed(1)} tok/s` : "--";
+        } else metric.value = outputTokens ? "≈31.2 tok/s" : "--";
+      }
+      return snapshot;
+    };
+    for (const { id, value, label, short, hint } of speedMetrics) {
+      assert.equal(speedRow(id).querySelector(".usage-detail-label").textContent, label);
+      assert.equal(speedRow(id).querySelector(".usage-detail-value").textContent, value);
+      assert.match(speedRow(id).querySelector(".usage-detail-value").title, hint);
+      speedRow(id).querySelector("input").click();
+      assert.equal(speedSummary(id).textContent, `${short} ${value}`);
+      assert.match(speedSummary(id).title, hint);
+      speedRow(id).querySelector("input").click();
+      assert.equal(speedSummary(id), null);
+    }
+    speedRow("firstTokenLatency").querySelector("input").click();
+    speedRow("turnOutputSpeed").querySelector("input").click();
+    monitor.updateUsage(liveUsage(3000));
+    const editor = host.shadowRoot.querySelector('[data-setting-text="autoResumeMessage"]');
+    editor.focus();
+    clockNow += 1000;
+    tick();
+    assert.equal(speedDetail("firstTokenLatency").textContent, "…4.0s");
+    assert.equal(speedSummary("firstTokenLatency").textContent, "首字 …4.0s");
+    assert.match(speedSummary("firstTokenLatency").title, /…4\.0s[\s\S]*等待首条/);
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "均速 --", "no fabricated speed before the first usage sample");
+    monitor.updateUsage(liveUsage(5000, 150, "=2.2s"));
+    clockNow += 1000;
+    tick();
+    assert.equal(speedSummary("firstTokenLatency").textContent, "首字 2.2s", "first observed latency stops the running wait");
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "均速 25.0 tok/s");
+    assert.match(speedSummary("turnOutputSpeed").title, /25\.0 tok\/s[\s\S]*按秒更新/);
+    assert.equal(speedDetail("turnOutputSpeed").textContent, "25.0 tok/s");
+    assert.equal(speedDetail("lastOutputSpeed").textContent, "31.2 tok/s", "latest call rate holds between snapshots");
+    assert.equal(host.shadowRoot.activeElement, editor, "updating metrics does not rebuild focused controls");
+    clockNow += 86400000;
+    tick();
+    assert.equal(speedDetail("turnOutputSpeed").textContent, "2.3 tok/s", "elapsed extrapolation is capped at 60 seconds");
+    monitor.updateUsage(timedUsage({ durationMs: 3599000, estimated: false, running: false }));
+    clockNow += 2000;
+    tick();
+    assert.equal(speedDetail("turnOutputSpeed").textContent, "26.1 tok/s");
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "均速 26.1 tok/s");
+    assert.match(speedRow("turnOutputSpeed").title, /上一轮/);
+    editor.blur();
+    speedRow("firstTokenLatency").querySelector("input").click();
+    speedRow("turnOutputSpeed").querySelector("input").click();
+    speedRow("lastOutputSpeed").querySelector("input").click();
     host.shadowRoot.querySelector('[data-setting="englishUi"]').click();
     assert.equal(durationDetail().textContent, "59m59s");
+    for (const { id, english } of speedMetrics) {
+      assert.equal(speedRow(id).querySelector(".usage-detail-label").textContent, english);
+      assert.match(speedRow(id).title, /previous turn/i);
+    }
+    assert.equal(speedSummary("lastOutputSpeed").textContent, "Speed 39.9 tok/s");
     host.shadowRoot.querySelector('[data-setting="minimalMode"]').click();
     assert.equal(durationSummary().textContent, "59m59s", "minimal mode omits the label only");
+    assert.equal(speedSummary("lastOutputSpeed").textContent, "39.9tok/s");
     monitor.updateUsage(timedUsage({ durationMs: 0, estimated: false, incomplete: true, running: false }));
     assert.equal(durationDetail().textContent, "0s+");
+    speedRow("firstTokenLatency").querySelector("input").click();
+    speedRow("turnOutputSpeed").querySelector("input").click();
+    monitor.updateUsage(liveUsage(8000, 240, "3.7s", true));
+    clockNow += 2000;
+    tick();
+    assert.equal(speedSummary("firstTokenLatency").textContent, "3.7s");
+    assert.equal(speedDetail("firstTokenLatency").textContent, "3.7s");
+    assert.match(speedSummary("firstTokenLatency").title, /upper bound/);
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "24.0tok/s");
+    assert.match(speedSummary("turnOutputSpeed").title, /24\.0 tok\/s[\s\S]*every second/);
+    assert.match(speedRow("lastOutputSpeed").title, /latest call/);
     monitor.updateUsage({ ...usage, currentThreadId: otherThreadId, sources: { ...usage.sources,
       session: { ...usage.sources.session, status: "loading", metrics: [] },
     } });
+    clockNow += 1000;
+    tick();
+    assert.equal(speedSummary("turnOutputSpeed").textContent, "--");
+    assert.equal(speedSummary("firstTokenLatency").textContent, "--");
     assert.equal(durationDetail().textContent, "--", "thread switches cannot inherit prior execution time");
     assert.equal(durationSummary().textContent, "--");
+    for (const { id } of speedMetrics) assert.equal(speedRow(id).querySelector(".usage-detail-value").textContent, "--");
+    assert.equal(speedSummary("lastOutputSpeed").textContent, "--", "thread switches clear previous speeds");
     const readyMetrics = monitor.usage.sources.official.metrics;
     assert.ok(readyMetrics.length);
     monitor.updateUsage({ ...usage, sources: { ...usage.sources,
@@ -1110,8 +1305,7 @@ try {
     delete window.__CODEX_USAGE_MONITOR_BACKEND__;
     delete window.__CODEX_USAGE_MONITOR_PERSISTED_SETTINGS__;
   }
-  // History is narrower than the five-column panel. Refreshes also replace its
-  // entry button, so neither positioning nor focus may keep those old nodes.
+  // A new official sample can replace the history entry while its chart is open.
   window.localStorage.clear();
   window.document.getElementById("composer-wrapper").innerHTML = composerMarkup();
   const historyNow = new Date(2026, 9, 13, 12).getTime();
@@ -1173,7 +1367,9 @@ try {
     const originalBack = shadow.querySelector('[data-history-close]');
     monitor.updateUsage(historyUsage);
     assert.equal(shadow.querySelector('[data-history-close]'), originalBack, 'unchanged history should retain its chart DOM');
-    assert.equal(originalEntry.isConnected, false, 'ordinary refresh replaces the column entry button');
+    assert.equal(originalEntry.isConnected, true, 'unchanged quota should retain the column entry button');
+    monitor.updateUsage({ ...historyUsage, todayTokens: 999000 });
+    assert.equal(originalEntry.isConnected, false, 'a changed quota column replaces its entry button');
     originalBack.click();
     assert.equal(shadow.activeElement, shadow.querySelector('[data-history-open]'), 'Back focuses the live entry button after refresh');
     for (const viewport of [1280, 1024, 480, 320]) {
@@ -1181,7 +1377,7 @@ try {
       monitor.ensure();
       const width = Number.parseFloat(host.style.getPropertyValue('--usage-popover-width'));
       const left = Number.parseFloat(host.style.getPropertyValue('--usage-left')) + Number.parseFloat(host.style.getPropertyValue('--usage-popover-shift'));
-      assert.equal(width, Math.min(660, viewport - 24));
+      assert.equal(width, Math.min(680, viewport - 24));
       assert.ok(left >= 12 && left + width <= viewport - 12, 'all columns remain reachable within the viewport');
     }
     assert.equal(host.style.getPropertyValue("--usage-column-widths"), "repeat(1, minmax(0, 1fr))");
