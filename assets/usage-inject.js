@@ -1803,8 +1803,28 @@
   };
 
   let preferredComposer = null;
+  // After sleep a native overlay can fade away without a DOM change. Retry at
+  // 250 ms, 1 s and 3 s, keeping a single timer independent of the DOM debounce.
+  const recoveryDelays = [250, 750, 2000];
+  let recoveryTimer = null;
+  const cancelRecovery = () => {
+    if (recoveryTimer !== null) clearTimeout(recoveryTimer);
+    recoveryTimer = null;
+  };
+  const retryPlacement = (attempt = 0) => {
+    if (recoveryTimer !== null || attempt >= recoveryDelays.length || document.hidden) return;
+    const health = window[STATE_KEY]?.health;
+    if (!health || health.ok || health.reason === "dot-composer" || health.reason === "chatgpt-composer") return;
+    recoveryTimer = setTimeout(() => {
+      recoveryTimer = null;
+      if (document.hidden) return;
+      ensure();
+      retryPlacement(attempt + 1);
+    }, recoveryDelays[attempt]);
+  };
   const ensure = () => {
     const state = window[STATE_KEY];
+    const wasReady = state?.health.ok;
     const placement = findPlacement(HOST_ID, preferredComposer);
     if (!placement.composer) {
       preferredComposer = null;
@@ -1813,6 +1833,7 @@
       if (state) {
         state.host = null;
         state.health = { ok: false, reason: placement.reason, strategy: placement.strategy, checkedAt: Date.now() };
+        if (wasReady) retryPlacement();
       }
       return null;
     }
@@ -2086,6 +2107,8 @@
         checkedAt: Date.now(),
       };
     }
+    if (position.ok) cancelRecovery();
+    else if (wasReady) retryPlacement();
     if (created || moved || host.dataset.rendered !== "true") render(host, state?.usage || window[USAGE_KEY]);
     return host;
   };
@@ -2098,7 +2121,20 @@
       ensure();
     }, PLACEMENT_DEBOUNCE_MS);
   };
-  const observer = new MutationObserver(scheduleEnsure);
+  const observer = new MutationObserver((records) => {
+    // A narrow toolbar sets host.hidden on each check. Do not let our own
+    // attribute write continuously re-arm the layout debounce.
+    if (records.every(({ target, attributeName }) =>
+      attributeName === "hidden" && target.id === HOST_ID && target.dataset.status === "degraded")) return;
+    // The portal lives in document.body, so it stays visible when a task page
+    // is hidden. Recheck its anchor before the new page paints.
+    if ((preferredComposer && !preferredComposer.isConnected) || records.some(({ attributeName }) =>
+      attributeName === "data-app-shell-active-page" || attributeName === "data-tab-id")) {
+      ensure();
+    } else {
+      scheduleEnsure();
+    }
+  });
   const observerTarget = document.documentElement || document;
   observer.observe(observerTarget, {
     childList: true, subtree: true, attributes: true,
@@ -2116,10 +2152,12 @@
     if (state?.host) updateCountdowns(state.host, state.usage);
   }, COUNTDOWN_INTERVAL_MS);
   const resizeHandler = scheduleEnsure;
-  const visibilityHandler = () => {
-    if (document.hidden) return;
-    ensure();
+  const visibilityHandler = (event) => {
+    if (document.hidden) return cancelRecovery();
     const state = window[STATE_KEY];
+    if (event?.type === "focus" && state?.health.ok && state.host?.isConnected) return;
+    ensure();
+    retryPlacement();
     if (state?.host) updateCountdowns(state.host, state.usage);
   };
   const outsideHandler = (event) => {
@@ -2132,6 +2170,10 @@
   };
   window.addEventListener("resize", resizeHandler, { passive: true });
   window.addEventListener("pointerdown", outsideHandler, true);
+  window.addEventListener("codex-usage-monitor-wake", visibilityHandler);
+  window.addEventListener("focus", visibilityHandler);
+  window.addEventListener("pageshow", visibilityHandler);
+  document.addEventListener("resume", visibilityHandler);
   document.addEventListener("visibilitychange", visibilityHandler);
 
   window[STATE_KEY] = {
@@ -2234,8 +2276,13 @@
       clearInterval(timer);
       clearInterval(countdownTimer);
       if (scheduler.timeout) clearTimeout(scheduler.timeout);
+      cancelRecovery();
       window.removeEventListener("resize", resizeHandler);
       window.removeEventListener("pointerdown", outsideHandler, true);
+      window.removeEventListener("codex-usage-monitor-wake", visibilityHandler);
+      window.removeEventListener("focus", visibilityHandler);
+      window.removeEventListener("pageshow", visibilityHandler);
+      document.removeEventListener("resume", visibilityHandler);
       document.removeEventListener("visibilitychange", visibilityHandler);
       document.getElementById(HOST_ID)?.remove();
       clearPlacement();
